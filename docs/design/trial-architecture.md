@@ -111,7 +111,10 @@ until recorded in meta.
   associated-type defaults, so the "default" is a line each scalar writes: `GenericKernels` (every
   hook for every scalar) or `NativeKernels` (`f32`, `f64`, `c32`, `c64`). The matrix product's
   driver keeps the empty, vector and rank-one cases on the generic kernels and hands the rest to
-  the provider. The triangular-output variant is not in #23.
+  the provider. The triangular-output variant is not in #23. Since #59 the hook is a plan,
+  scratch and run triple (`Gemm::plan`, `scratch`, `estimate`, `run`, `run_alloc`): the plan
+  fixes the path, the team width and the tile grid once per call, from the shape and the
+  `ParShape`, and the scratch query and the run both read it (`kernel-selection.md` §4, in #52).
 - **Cost.** A hook's provider declares its rate per kernel family. The cost model reads the row of
   the selected (host class, scalar, kernel), with a ratio to `f64` as fallback. Block sizes and
   recursion crossovers are derived from the same row, not from literals in drivers. The fallback
@@ -131,7 +134,7 @@ until recorded in meta.
   take their packing memory from the caller's stack in `matmul_with_scratch` (#34; it was the
   exception of #23 until their `gemm_with_stack` entries). Proposed in this trial (#34): the
   allocating entries `matmul` and `matmul_with_conj` let the provider find its memory itself
-  (`Gemm::gemm_alloc`), which for these kernels means their thread-locals, so a small product
+  (`Gemm::run_alloc`), which for these kernels means their thread-locals, so a small product
   does not pay for sizing and allocating a stack on every call. On x86-64,
   `t4a-private-gemm-x86` asks for about twice the L3 size per participant whatever the shape;
   that request reaches only a caller of `matmul_with_scratch`, and the rustdoc of

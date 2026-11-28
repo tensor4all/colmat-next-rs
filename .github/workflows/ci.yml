@@ -89,6 +89,8 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --profile ci
+      # The plan trace (`trace-plans`, #59) is off by default: its test and doc test once with it.
+      - run: cargo test -p colmat-core --profile ci --features trace-plans -- trace
 
   msrv:
     name: msrv

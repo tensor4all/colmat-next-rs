@@ -345,7 +345,7 @@ fn matmul_matches_the_reference_c32() {
 
 // The generic kernels on the native types, whose SIMD registers they then use: the product of
 // a scalar that names `GenericKernels`. They are skipped under Miri because they would repeat
-// work done there: `native_gemm` returns `gemm_generic` for every native type under `cfg(miri)`
+// work done there: `native_plan` plans the generic path for every native type under `cfg(miri)`
 // (`native.rs`), so `matmul_matches_the_reference_f64` and `_c64` above already take the
 // generic path in the weekly Miri jobs (`heavy-tests.yml`, Stacked and Tree Borrows). Miri runs
 // it on one thread only: the team tests are `not(miri)`, since threadteam's pool calls foreign
@@ -457,8 +457,8 @@ fn team_shapes<T: TestScalar>() -> Vec<(usize, usize, usize)> {
 }
 
 /// `dst := 1.5 * lhs * rhs` on `par`: through [`matmul`] (the kernels' thread-locals,
-/// `Gemm::gemm_alloc`) or, when `stacked`, through [`matmul_with_scratch`] (the packing memory
-/// from the stack, `Gemm::gemm`). Returns the result and whether the team path ran.
+/// `Gemm::run_alloc`) or, when `stacked`, through [`matmul_with_scratch`] (the packing memory
+/// from the stack, `Gemm::run`). Returns the result and whether the team path ran.
 #[cfg(all(feature = "threadteam", not(miri)))]
 fn team_product<T: TestScalar>(
 	a: &Mat<T>,
@@ -868,4 +868,320 @@ fn depth_split_rule() {
 	assert!(depth_split::<f64>(64, 1024));
 	assert!(depth_split::<c64>(32, 1024));
 	assert!(!depth_split::<c64>(33, 1024));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plans (#59)
+
+/// The shapes of the plan tests for `T`: the team shapes, both sides of `nano-gemm`'s range
+/// (`16^3` multiply-adds), and small, thin and odd shapes on either path.
+#[cfg(all(feature = "threadteam", not(miri)))]
+fn plan_shapes<T: TestScalar>() -> Vec<(usize, usize, usize)> {
+	let mut s = team_shapes::<T>();
+	s.extend([
+		(16, 16, 16),
+		(17, 16, 16),
+		(3, 5, 7),
+		(64, 64, 64),
+		(1000, 8, 8),
+		(8, 1000, 8),
+		(100, 100, 100),
+		(33, 257, 65),
+	]);
+	s
+}
+
+/// The hook as `main` ran it before #59 ([`native::main_path`]) and the planned hook give the
+/// same bits for every plan shape, at `Par::Seq` and on teams of 2 to 8, through both entries
+/// (`run` with the packing memory from the stack, `run_alloc` with the kernels' own), for the
+/// native provider and for the generic one. The plan's width is the width `main` decided at run
+/// time from the `Par`, and its scratch is never larger than `main`'s, which covered every
+/// width.
+#[cfg(all(feature = "threadteam", not(miri)))]
+fn planned_product_is_mains<T: TestScalar + native::Native>(name: &str)
+where
+	colmat_traits::NativeKernels: Gemm<T, Plan = crate::kernels::GemmPlan>,
+{
+	use crate::kernels::{GemmCall, GemmPath};
+	use crate::utils::team::with_team;
+	use colmat_traits::{GenericKernels, NativeKernels};
+	use native::main_path;
+	let mut rng = Rng(19);
+	let alpha = T::new(1.5, -0.25);
+	for (m, n, k) in plan_shapes::<T>() {
+		let a = Mat::<T>::from_fn(m, k, |_, _| T::new(rng.next(), rng.next()));
+		let b = Mat::<T>::from_fn(k, n, |_, _| T::new(rng.next(), rng.next()));
+		let d = Mat::<T>::from_fn(m, n, |_, _| T::new(rng.next(), rng.next()));
+		let call = GemmCall::new(m, n, k);
+		for width in 1..=8 {
+			with_team(width, |mut par| {
+				let shape = par.shape();
+				let ctx = format!("{name} {m}x{n}x{k} width {width}");
+				let plan = <NativeKernels as Gemm<T>>::plan(call, shape);
+				// the width `main` took at run time, from the `Par` itself
+				let macs = (m * n * k) as f64;
+				let serial = crate::utils::cost::serial_time(
+					m * n * k,
+					crate::utils::cost::rate::gemm_mac().of::<T>(),
+				);
+				let mains = crate::utils::cost::par_width_time(&par, serial, 1);
+				let (rh, cw, nrow, ncol) = generic::split_tiles(m, n, mains);
+				if plan.path() == GemmPath::NanoGemm {
+					assert_eq!(plan.width(), 1, "{ctx}");
+					assert!(macs <= 4096.0, "{ctx}");
+				} else {
+					assert_eq!(plan.grid(), (nrow, ncol), "{ctx}");
+					assert_eq!(plan.tile(), (rh, cw), "{ctx}");
+					let w = if nrow * ncol == 1 { 1 } else { mains };
+					assert_eq!(plan.width(), w, "{ctx}");
+				}
+				let ours = <NativeKernels as Gemm<T>>::scratch(&plan);
+				let theirs = main_path::native_scratch::<T>(m, n, k, shape);
+				assert!(
+					ours.size_bytes() <= theirs.size_bytes(),
+					"{ctx}: scratch {} > main's {}",
+					ours.size_bytes(),
+					theirs.size_bytes()
+				);
+				for stacked in [false, true] {
+					let mut planned = d.clone();
+					let mut mains = d.clone();
+					let mut buf = MemBuffer::new(theirs.or(ours));
+					if stacked {
+						<NativeKernels as Gemm<T>>::run(
+							&plan,
+							planned.as_mut().as_dyn_stride_mut(),
+							Accum::Add,
+							a.as_ref().as_dyn_stride(),
+							Conj::No,
+							b.as_ref().as_dyn_stride(),
+							Conj::Yes,
+							&alpha,
+							par.reborrow(),
+							MemStack::new(&mut buf),
+						);
+					} else {
+						<NativeKernels as Gemm<T>>::run_alloc(
+							&plan,
+							planned.as_mut().as_dyn_stride_mut(),
+							Accum::Add,
+							a.as_ref().as_dyn_stride(),
+							Conj::No,
+							b.as_ref().as_dyn_stride(),
+							Conj::Yes,
+							&alpha,
+							par.reborrow(),
+						);
+					}
+					main_path::native_gemm(
+						mains.as_mut().as_dyn_stride_mut(),
+						Accum::Add,
+						a.as_ref().as_dyn_stride(),
+						Conj::No,
+						b.as_ref().as_dyn_stride(),
+						Conj::Yes,
+						&alpha,
+						par.reborrow(),
+						stacked.then(|| MemStack::new(&mut buf)),
+					);
+					assert!(
+						planned == mains,
+						"{ctx} stacked {stacked}: differs from main"
+					);
+				}
+				// the generic provider
+				let gplan = <GenericKernels as Gemm<T>>::plan(call, shape);
+				assert_eq!(gplan.path(), GemmPath::Generic, "{ctx}");
+				let mut planned = d.clone();
+				let mut mains = d.clone();
+				<GenericKernels as Gemm<T>>::run(
+					&gplan,
+					planned.as_mut().as_dyn_stride_mut(),
+					Accum::Add,
+					a.as_ref().as_dyn_stride(),
+					Conj::Yes,
+					b.as_ref().as_dyn_stride(),
+					Conj::No,
+					&alpha,
+					par.reborrow(),
+					MemStack::new(&mut []),
+				);
+				main_path::generic_gemm(
+					mains.as_mut().as_dyn_stride_mut(),
+					Accum::Add,
+					a.as_ref().as_dyn_stride(),
+					Conj::Yes,
+					b.as_ref().as_dyn_stride(),
+					Conj::No,
+					&alpha,
+					par.reborrow(),
+				);
+				assert!(planned == mains, "{ctx} generic: differs from main");
+			});
+		}
+	}
+}
+
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+fn planned_product_is_mains_f64() {
+	planned_product_is_mains::<f64>("f64");
+}
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+fn planned_product_is_mains_f32() {
+	planned_product_is_mains::<f32>("f32");
+}
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+fn planned_product_is_mains_c64() {
+	planned_product_is_mains::<c64>("c64");
+}
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+fn planned_product_is_mains_c32() {
+	planned_product_is_mains::<c32>("c32");
+}
+
+/// A plan is a pure function of the call and the `ParShape`: two plans of the same inputs are
+/// equal, and `matmul_scratch` is the plan's scratch (with the driver's, empty here).
+#[test]
+fn a_plan_is_a_function_of_its_inputs() {
+	use crate::kernels::GemmCall;
+	use colmat_traits::NativeKernels;
+	for (m, n, k) in [(3, 5, 7), (100, 100, 100), (300, 200, 100)] {
+		let call = GemmCall::new(m, n, k);
+		let p = <NativeKernels as Gemm<f64>>::plan(call, ParShape::Seq);
+		assert_eq!(p, <NativeKernels as Gemm<f64>>::plan(call, ParShape::Seq));
+		assert_eq!(p.call(), call);
+		assert_eq!(p.par(), ParShape::Seq);
+		assert_eq!((p.width(), p.grid(), p.tile()), (1, (1, 1), (m, n)));
+		let e = <NativeKernels as Gemm<f64>>::estimate(&p);
+		assert_eq!(e.width, 1);
+		assert!(e.serial > core::time::Duration::ZERO);
+		assert_eq!(
+			matmul_scratch::<f64>(m, n, k, ParShape::Seq),
+			<NativeKernels as Gemm<f64>>::scratch(&p)
+		);
+	}
+}
+
+/// `run` panics before it writes when `par` is not of the plan's shape (#59, answer 2) or the
+/// views are not of its call: a stack sized for the plan may be too small for another.
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+fn run_panics_before_writing_on_another_par_or_call() {
+	use crate::kernels::GemmCall;
+	use crate::utils::team::with_team;
+	use colmat_traits::NativeKernels;
+	let (m, n, k) = (128, 128, 128);
+	let a = Mat::<f64>::from_fn(m, k, |i, j| (i + j) as f64);
+	let b = Mat::<f64>::from_fn(k, n, |i, j| (i * j) as f64);
+	let before = Mat::<f64>::from_fn(m, n, |i, j| (i + 2 * j) as f64);
+	let attempt = |plan: crate::kernels::GemmPlan,
+	               dst_rows: usize,
+	               par: Par<'_>| {
+		let mut dst =
+			Mat::<f64>::from_fn(dst_rows, n, |i, j| (i + 2 * j) as f64);
+		let req = <NativeKernels as Gemm<f64>>::scratch(&plan);
+		let mut buf = MemBuffer::new(req);
+		let lhs = a.as_ref().subrows(0, dst_rows);
+		let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			<NativeKernels as Gemm<f64>>::run(
+				&plan,
+				dst.as_mut().as_dyn_stride_mut(),
+				Accum::Add,
+				lhs.as_dyn_stride(),
+				Conj::No,
+				b.as_ref().as_dyn_stride(),
+				Conj::No,
+				&1.0,
+				par,
+				MemStack::new(&mut buf),
+			)
+		}));
+		(r.is_err(), dst)
+	};
+	let call = GemmCall::new(m, n, k);
+	// planned for a team of four, run on one thread
+	let plan = <NativeKernels as Gemm<f64>>::plan(call, ParShape::team(4));
+	let (panicked, dst) = attempt(plan, m, Par::Seq);
+	assert!(panicked && dst == before, "another ParShape");
+	// planned for one thread, run on a team of two
+	let plan = <NativeKernels as Gemm<f64>>::plan(call, ParShape::Seq);
+	let (panicked, dst) = with_team(2, |par| attempt(plan, m, par));
+	assert!(panicked && dst == before, "a team for a Seq plan");
+	// planned for 128 rows, run on 64
+	let (panicked, dst) = attempt(plan, 64, Par::Seq);
+	assert!(
+		panicked && dst == before.as_ref().subrows(0, 64),
+		"another call"
+	);
+	// the right inputs run
+	let (panicked, _) = attempt(plan, m, Par::Seq);
+	assert!(!panicked);
+}
+
+/// With `trace-plans`, each product that reaches the hook records its plan once, on the calling
+/// thread, with the path, width and grid it ran; the driver's own paths (a matrix-vector
+/// product here) record nothing.
+#[cfg(all(feature = "trace-plans", feature = "threadteam", not(miri)))]
+#[test]
+fn the_trace_records_each_plan_that_ran() {
+	use crate::kernels::{GemmCall, GemmPath};
+	use crate::trace::{TracedPlan, record};
+	use crate::utils::team::with_team;
+	use colmat_traits::NativeKernels;
+	let product = |m: usize, n: usize, k: usize, par: Par<'_>| {
+		let a = Mat::<f64>::from_fn(m, k, |i, j| (i + j) as f64);
+		let b = Mat::<f64>::from_fn(k, n, |i, j| (i * j) as f64);
+		let mut c = Mat::<f64>::zeros(m, n);
+		matmul(&mut c, Accum::Replace, &a, &b, 1.0, par);
+	};
+	let plan = |m, n, k, par: ParShape| {
+		<NativeKernels as Gemm<f64>>::plan(GemmCall::new(m, n, k), par)
+	};
+	let gemm = |p| TracedPlan::Gemm(p);
+
+	let ((), plans) = record(|| product(4, 4, 4, Par::Seq));
+	assert_eq!(plans, [gemm(plan(4, 4, 4, ParShape::Seq))]);
+	let TracedPlan::Gemm(p) = plans[0];
+	assert_eq!(p.path(), GemmPath::NanoGemm);
+
+	let ((), plans) = record(|| product(256, 256, 256, Par::Seq));
+	assert_eq!(plans, [gemm(plan(256, 256, 256, ParShape::Seq))]);
+	let TracedPlan::Gemm(p) = plans[0];
+	assert_eq!((p.path(), p.width()), (native::packed_path(), 1));
+
+	// on a team: one record, by the caller, with the width and grid of the team split
+	let (shape, plans) = with_team(4, |par| {
+		let shape = par.shape();
+		(shape, record(|| product(256, 256, 256, par)).1)
+	});
+	assert_eq!(plans, [gemm(plan(256, 256, 256, shape))]);
+	let TracedPlan::Gemm(p) = plans[0];
+	assert!(p.width() > 1 && p.grid().0 * p.grid().1 > 1, "{p:?}");
+
+	// the driver's matrix-vector path does not reach the hook
+	let ((), plans) = record(|| product(256, 1, 256, Par::Seq));
+	assert!(plans.is_empty(), "{plans:?}");
+
+	// nested: the inner record takes its own, and the outer sees both
+	let ((inner, ()), outer) = record(|| {
+		let ((), inner) = record(|| product(4, 4, 4, Par::Seq));
+		(inner, product(5, 5, 5, Par::Seq))
+	});
+	assert_eq!(inner, [gemm(plan(4, 4, 4, ParShape::Seq))]);
+	assert_eq!(
+		outer,
+		[
+			gemm(plan(4, 4, 4, ParShape::Seq)),
+			gemm(plan(5, 5, 5, ParShape::Seq))
+		]
+	);
+
+	// nothing is recorded outside a record
+	product(4, 4, 4, Par::Seq);
+	let ((), plans) = record(|| {});
+	assert!(plans.is_empty());
 }

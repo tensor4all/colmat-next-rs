@@ -6,12 +6,13 @@
 //!   [`matmul_scratch`], and allocates nothing else (design record §5, "Workspace"), from the
 //!   first call on (#34);
 //! - [`matmul`] and [`matmul_with_conj`] allocate the driver's own scratch, once per call, and
-//!   let the kernel provider find its memory itself ([`Gemm::gemm_alloc`]): the packed kernels of
+//!   let the kernel provider find its memory itself ([`Gemm::run_alloc`]): the packed kernels of
 //!   `f32`, `f64`, `c32` and `c64` keep theirs in thread-locals (see their "Allocation" sections).
 //!
 //! The driver here handles the empty, vector and rank-one cases with the generic kernels of
 //! [`generic`], and hands every other product to the scalar's kernel provider
-//! ([`Gemm`], through [`ComplexField::Kernels`]).
+//! ([`Gemm`], through [`ComplexField::Kernels`]): it asks the provider for a plan of the call
+//! ([`Gemm::plan`]), and runs that plan.
 //!
 //! Ported from colmat-rs `faer/src/linalg/matmul/mod.rs` at `71337cdc` (`matmul_imp`,
 //! `matmul`, `matmul_with_conj` and `precondition`, lines 1260-1680 and 2019-2200; MIT, faer's
@@ -23,7 +24,7 @@
 pub mod generic;
 mod native;
 
-use crate::kernels::{Gemm, KernelField};
+use crate::kernels::{Gemm, GemmCall, KernelField};
 use crate::mat::{AsMatMut, AsMatRef, MatMut, MatRef};
 use crate::{Accum, Conj, Par, ParShape, Shape};
 use colmat_traits::math_utils::zero;
@@ -50,7 +51,7 @@ fn precondition<M: Shape, N: Shape, K: Shape>(
 /// The scratch [`matmul_with_scratch`] needs for an `m x n` product of depth `k` on `par`.
 ///
 /// It depends on the shape and the parallelism only, not on the strides or the conjugation.
-/// It holds the kernel provider's own ([`Gemm::gemm_scratch`]), and the partial sums of a
+/// It holds the kernel provider's own ([`Gemm::scratch`] of its plan), and the partial sums of a
 /// column-major matrix-vector product whose depth a team splits (`nrows x width` elements,
 /// #28): see [`matmul_with_scratch`], "Rounding on a team". On x86-64 the packed products of
 /// `f32`, `f64`, `c32` and `c64` ask for about twice the L3 size per participant whatever
@@ -67,13 +68,14 @@ pub fn matmul_scratch<T: KernelField>(
 	// The general product: every shape reaches it when its layout has no shortcut (a strided
 	// vector, a rank-one product whose `dst` is neither column- nor row-major), and the query
 	// does not see the layout.
-	let general = <T::Kernels as Gemm<T>>::gemm_scratch(m, n, k, par);
+	let plan = <T::Kernels as Gemm<T>>::plan(GemmCall::new(m, n, k), par);
+	let general = <T::Kernels as Gemm<T>>::scratch(&plan);
 	driver_scratch::<T>(m, n, k, par).or(general)
 }
 
 /// The scratch of the driver itself, without the kernel provider's: the partial sums of a
 /// column-major matrix-vector product whose depth a team splits. What the allocating entries
-/// allocate, since their provider finds its own memory ([`Gemm::gemm_alloc`]).
+/// allocate, since their provider finds its own memory ([`Gemm::run_alloc`]).
 fn driver_scratch<T: KernelField>(
 	m: usize,
 	n: usize,
@@ -200,7 +202,7 @@ pub fn matmul_with_scratch<T: KernelField, M: Shape, N: Shape, K: Shape>(
 ///
 /// This entry allocates, once per call, the driver's own scratch: the partial sums of a
 /// column-major matrix-vector product whose depth a team splits, and nothing for any other
-/// product. The kernel provider finds its memory itself ([`Gemm::gemm_alloc`]): the packed
+/// product. The kernel provider finds its memory itself ([`Gemm::run_alloc`]): the packed
 /// products of `f32`, `f64`, `c32` and `c64` keep theirs in thread-locals, so
 ///
 /// - `t4a-gemm` allocates on a thread's first call (an L2-sized buffer and the pack buffer),
@@ -321,9 +323,9 @@ pub fn matmul<
 /// Where the kernel provider's working memory comes from.
 #[derive(Clone, Copy)]
 enum Packing {
-	/// From the stack ([`Gemm::gemm`]), which holds [`matmul_scratch`].
+	/// From the stack ([`Gemm::run`]), which holds [`matmul_scratch`].
 	Stack,
-	/// From the provider ([`Gemm::gemm_alloc`]); the stack holds [`driver_scratch`].
+	/// From the provider ([`Gemm::run_alloc`]); the stack holds [`driver_scratch`].
 	Provider,
 }
 
@@ -441,12 +443,15 @@ fn matmul_imp<T: KernelField>(
 			return;
 		}
 	}
+	// planned for the shape of the `Par` the call was given, as `matmul_scratch` was
+	let plan =
+		<T::Kernels as Gemm<T>>::plan(GemmCall::new(m, n, k), par.shape());
 	match packing {
-		Packing::Stack => <T::Kernels as Gemm<T>>::gemm(
-			dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
+		Packing::Stack => <T::Kernels as Gemm<T>>::run(
+			&plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
 		),
-		Packing::Provider => <T::Kernels as Gemm<T>>::gemm_alloc(
-			dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par,
+		Packing::Provider => <T::Kernels as Gemm<T>>::run_alloc(
+			&plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par,
 		),
 	}
 }

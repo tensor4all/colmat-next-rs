@@ -47,6 +47,9 @@ apple-sme = [
 ]
 # The parallel route: `Par::Team` runs its regions on a threadteam team (#20).
 threadteam = ["std", "colmat-base/threadteam", "dep:threadteam"]
+# A thread-local trace of the plans the primitives ran (`colmat_core::trace`, #59). Off by
+# default; without it nothing is recorded and nothing is compiled.
+trace-plans = ["std"]
 
 [lints]
 workspace = true

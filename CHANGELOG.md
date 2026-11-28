@@ -18,6 +18,18 @@ All notable changes are recorded here. The format follows
   `colmat-core` the strided test matrices and the team gate and counters they used. CI checks
   `colmat-base`'s feature combinations, runs Miri over it, runs Kani on it, and mutates it with the
   tests of the whole workspace.
+- `colmat-core` (#59): the `Gemm<T>` hook is a plan, scratch and run triple. `Gemm::plan` takes a
+  `GemmCall` (the shape) and the `ParShape`, and fixes the path (`GemmPath`: generic,
+  `nano-gemm`, `t4a-gemm` or `t4a-private-gemm-x86`), the team width and the tile grid;
+  `Gemm::scratch`, `Gemm::estimate` and `Gemm::run`/`run_alloc` take that plan, and replace
+  `gemm_scratch`, `ns_per_mac` and `gemm`/`gemm_alloc`. The width is the one the product took
+  at run time before, now computed from the `ParShape`, so every product runs on the same kernel,
+  width and tiles, bit for bit (a test-only copy of the previous path checks this). The scratch
+  of a team product covers the plan's width only, instead of every width up to the degree, so
+  `matmul_scratch` can only shrink. `run` panics, before writing, when `par` is not of the
+  plan's `ParShape` or the views are not of its call. The public `matmul*` entries do not
+  change. The plan names the backend, not the kernel of each tile, which `t4a-gemm` and
+  `t4a-private-gemm-x86` still choose themselves.
 
 - `colmat-core` (#55): `host::info()` returns a `HostInfo`, decided once per process: the x86-64
   features (`avx2_fma`, `avx512f`), the aarch64 ones (`neon`, `fcma`, and SME for `f64` and
@@ -112,6 +124,9 @@ All notable changes are recorded here. The format follows
   `Array::as_mut` returns a slice borrowed from the array.
 
 ### Added
+
+- `colmat-core` (#59): the `trace-plans` feature (off by default) and `colmat_core::trace`:
+  `trace::record(f)` returns the plans the primitives ran on the calling thread during `f`.
 
 - `colmat-core` and `colmat-traits` (#23): the matrix product and its kernel hook (P1).
   - `colmat-traits`: `ComplexField::Kernels` names a scalar's kernel provider (S2):

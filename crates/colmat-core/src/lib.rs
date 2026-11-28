@@ -29,3 +29,5 @@ pub use colmat_base::*;
 
 pub mod kernels;
 pub mod linalg;
+#[cfg(feature = "trace-plans")]
+pub mod trace;

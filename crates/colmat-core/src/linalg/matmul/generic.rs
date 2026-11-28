@@ -24,6 +24,7 @@
 
 use super::{Accum, Gemm};
 use crate::col::{ColMut, ColRef};
+use crate::kernels::{Estimate, GemmCall, GemmPath, GemmPlan};
 use crate::mat::{AsMatMut, MatMut, MatRef};
 use crate::row::RowRef;
 use crate::utils::bound::Dim;
@@ -701,17 +702,25 @@ fn rank_update_seq<'M, 'N, T: ComplexField>(
 // the product
 
 impl<T: ComplexField> Gemm<T> for GenericKernels {
+	type Plan = GemmPlan;
+
 	#[inline]
-	fn ns_per_mac() -> f64 {
-		crate::utils::cost::rate::gemm_mac().of::<T>()
+	fn plan(call: GemmCall, par: ParShape) -> GemmPlan {
+		split_plan(call, par, GemmPath::Generic, generic_ns_per_mac::<T>())
 	}
 
 	#[inline]
-	fn gemm_scratch(_: usize, _: usize, _: usize, _: ParShape) -> StackReq {
+	fn scratch(_: &GemmPlan) -> StackReq {
 		StackReq::EMPTY
 	}
 
-	fn gemm(
+	#[inline]
+	fn estimate(plan: &GemmPlan) -> Estimate {
+		plan_estimate(plan)
+	}
+
+	fn run(
+		plan: &GemmPlan,
 		dst: MatMut<'_, T, usize, usize>,
 		accum: Accum,
 		lhs: MatRef<'_, T, usize, usize>,
@@ -722,11 +731,32 @@ impl<T: ComplexField> Gemm<T> for GenericKernels {
 		par: Par<'_>,
 		_: &mut MemStack,
 	) {
-		gemm_generic(dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par)
+		plan.check(&dst, &lhs, &rhs, &par);
+		#[cfg(feature = "trace-plans")]
+		crate::trace::note(crate::trace::TracedPlan::Gemm(*plan));
+		run_generic(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par)
 	}
 }
 
-/// The generic product: [`split_product`] over [`gemm_generic_seq`].
+/// Serial nanoseconds per multiply-add of `T` of the generic product, for the cost model.
+#[inline]
+pub(crate) fn generic_ns_per_mac<T: ComplexField>() -> f64 {
+	crate::utils::cost::rate::gemm_mac().of::<T>()
+}
+
+/// [`Gemm::estimate`] of a [`GemmPlan`].
+#[inline]
+pub(crate) fn plan_estimate(plan: &GemmPlan) -> Estimate {
+	Estimate {
+		serial: plan.serial,
+		width: plan.width,
+	}
+}
+
+/// The generic product on `par`, planned for `par`'s shape: [`run_generic`] of
+/// [`GenericKernels`]'s plan. What the tests call to reach the generic packed product with a
+/// native type.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_generic<T: ComplexField>(
 	dst: MatMut<'_, T, usize, usize>,
@@ -738,13 +768,33 @@ pub(crate) fn gemm_generic<T: ComplexField>(
 	alpha: &T,
 	par: Par<'_>,
 ) {
-	let ns = <GenericKernels as Gemm<T>>::ns_per_mac();
+	let (m, n) = dst.shape();
+	let plan = <GenericKernels as Gemm<T>>::plan(
+		GemmCall::new(m, n, lhs.ncols()),
+		par.shape(),
+	);
+	run_generic(&plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par)
+}
+
+/// The generic product as `plan` says: [`split_product`] over [`gemm_generic_seq`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_generic<T: ComplexField>(
+	plan: &GemmPlan,
+	dst: MatMut<'_, T, usize, usize>,
+	accum: Accum,
+	lhs: MatRef<'_, T, usize, usize>,
+	conj_lhs: Conj,
+	rhs: MatRef<'_, T, usize, usize>,
+	conj_rhs: Conj,
+	alpha: &T,
+	par: Par<'_>,
+) {
 	split_product(
+		plan,
 		dst,
 		lhs,
 		rhs,
 		par,
-		ns,
 		|_, _| StackReq::EMPTY,
 		MemStack::new(&mut []),
 		|dst, lhs, rhs, _| {
@@ -753,26 +803,67 @@ pub(crate) fn gemm_generic<T: ComplexField>(
 	)
 }
 
-/// The width [`split_product`] runs a product of serial time `estimate` at, on a team of
-/// `par`: 1 when no width pays, otherwise one of `2..=degree` (the query side cannot know
-/// which, so [`split_product_scratch`] covers them all).
-fn split_widths(
+/// The plan of a product that runs on one thread whatever `par` is: `nano-gemm`'s range.
+pub(crate) fn single_plan(
+	call: GemmCall,
 	par: ParShape,
-	estimate: core::time::Duration,
-) -> core::ops::RangeInclusive<usize> {
+	path: GemmPath,
+	ns_per_mac: f64,
+) -> GemmPlan {
+	let macs = call.m.saturating_mul(call.n).saturating_mul(call.k);
+	GemmPlan {
+		call,
+		par,
+		path,
+		serial: crate::utils::cost::serial_time(macs, ns_per_mac),
+		width: 1,
+		tile: (call.m, call.n),
+		grid: (1, 1),
+	}
+}
+
+/// The plan of a product that [`split_product`] runs on `path`: the width its serial time
+/// (`ns_per_mac` per multiply-add) pays for on `par` ([`split_width`]), and the tile grid at
+/// that width ([`split_tiles`]).
+pub(crate) fn split_plan(
+	call: GemmCall,
+	par: ParShape,
+	path: GemmPath,
+	ns_per_mac: f64,
+) -> GemmPlan {
+	let mut plan = single_plan(call, par, path, ns_per_mac);
+	let width = split_width(par, plan.serial);
+	let (rh, cw, nrow, ncol) = split_tiles(call.m, call.n, width);
+	plan.width = if nrow * ncol == 1 { 1 } else { width };
+	plan.tile = (rh, cw);
+	plan.grid = (nrow, ncol);
+	plan
+}
+
+/// The width a product of serial time `estimate` runs at on a `Par` of shape `par`: the widest
+/// width in `2..=degree` at which one section pays, or 1 when none does. The same decision as
+/// [`par_width_time`](crate::utils::cost::par_width_time) with one section, which `main` took
+/// at run time from the `Par` (#59): a `ParShape` carries the degree and the dispatch costs of
+/// the team it was taken from, which is all that decision reads.
+fn split_width(par: ParShape, estimate: core::time::Duration) -> usize {
 	let degree = par.degree();
-	// the same rejection as `par_width_time` (the cheapest width of the same cost table)
+	// the same cheap rejection as `par_width_time` (the cheapest width of the same cost table)
 	if degree < 2
 		|| !crate::utils::cost::pays_at(estimate, 1, par.min_dispatch_cost())
 	{
-		return 1..=1;
+		return 1;
 	}
-	1..=degree
+	(2..=degree)
+		.rev()
+		.find(|&w| {
+			par.pays(estimate, 1, core::num::NonZeroUsize::new(w).unwrap())
+		})
+		.unwrap_or(1)
 }
 
 /// The tiles of [`split_product`] at `width`: the row height and column width of a tile, and
 /// the number of tile rows and columns; one tile covering `dst` below two participants.
-fn split_tiles(
+pub(super) fn split_tiles(
 	m: usize,
 	n: usize,
 	width: usize,
@@ -787,16 +878,15 @@ fn split_tiles(
 	(rh, cw, m.div_ceil(rh), n.div_ceil(cw))
 }
 
-/// The bytes one tile's part of the stack takes at `width` (every tile shape of the grid
+/// The bytes one tile's part of the stack takes under `plan` (every tile shape of the grid
 /// fits, wherever its part starts), and the number of tiles; `(0, tiles)` when `tile_req` is
 /// empty for every shape.
 fn split_part_bytes(
-	m: usize,
-	n: usize,
-	width: usize,
-	mut tile_req: impl FnMut(usize, usize) -> StackReq,
+	plan: &GemmPlan,
+	tile_req: impl Fn(usize, usize) -> StackReq,
 ) -> (usize, usize) {
-	let (rh, cw, nrow, ncol) = split_tiles(m, n, width);
+	let GemmCall { m, n, .. } = plan.call;
+	let ((rh, cw), (nrow, ncol)) = (plan.tile, plan.grid);
 	let tiles = nrow * ncol;
 	if tiles == 1 {
 		return (0, 1);
@@ -805,7 +895,9 @@ fn split_part_bytes(
 	let (rl, cl) = (m - (nrow - 1) * rh, n - (ncol - 1) * cw);
 	let mut req = tile_req(rh, cw);
 	for (r, c) in [(rl, cw), (rh, cl), (rl, cl)] {
-		req = req.or(tile_req(r, c));
+		if (r, c) != (rh, cw) {
+			req = req.or(tile_req(r, c));
+		}
 	}
 	if req.size_bytes() == 0 {
 		return (0, tiles);
@@ -815,60 +907,35 @@ fn split_part_bytes(
 	(bytes, tiles)
 }
 
-/// The scratch of [`split_product`] for an `m x n` product of depth `k` on `par`, when one
-/// call of `seq` on an `r x c` tile takes `tile_req(r, c)`: the larger of the whole product
-/// on one thread and one part per tile at every width the product may run at.
+/// The scratch of [`split_product`] under `plan`, when one call of `seq` on an `r x c` tile
+/// takes `tile_req(r, c)`: the whole product's on one tile, one part per tile otherwise.
 pub(crate) fn split_product_scratch(
-	m: usize,
-	n: usize,
-	k: usize,
-	par: ParShape,
-	ns_per_mac: f64,
+	plan: &GemmPlan,
 	tile_req: impl Fn(usize, usize) -> StackReq,
 ) -> StackReq {
-	let macs = m.saturating_mul(n).saturating_mul(k);
-	let estimate = crate::utils::cost::serial_time(macs, ns_per_mac);
-	// One evaluation of `tile_req` per distinct tile shape over all the widths: the grids of
-	// neighbouring widths often share their tiles, and a request is not cheap (#34). The
-	// shapes past the cache's size are evaluated each time.
-	let mut seen = [(0usize, 0usize, StackReq::EMPTY); 32];
-	let mut len = 0;
-	let mut cached = |r: usize, c: usize| {
-		if let Some(&(_, _, req)) =
-			seen[..len].iter().find(|&&(sr, sc, _)| (sr, sc) == (r, c))
-		{
-			return req;
-		}
-		let req = tile_req(r, c);
-		if len < seen.len() {
-			seen[len] = (r, c, req);
-			len += 1;
-		}
-		req
-	};
-	let mut req = cached(m, n);
-	for width in split_widths(par, estimate) {
-		let (bytes, tiles) = split_part_bytes(m, n, width, &mut cached);
-		if bytes != 0 {
-			req = req.or(StackReq::new::<u8>(bytes.saturating_mul(tiles)));
-		}
+	if plan.grid == (1, 1) {
+		return tile_req(plan.call.m, plan.call.n);
 	}
-	req
+	let (bytes, tiles) = split_part_bytes(plan, tile_req);
+	StackReq::new::<u8>(bytes.saturating_mul(tiles))
 }
 
-/// Runs a product on the width of `par` that its serial time (`ns_per_mac` per multiply-add)
-/// pays for: on one thread, `seq(dst, lhs, rhs)`; on a team, `seq` on each tile of a grid over
-/// `dst` ([`tile_grid`]: the grid that packs the least operand per participant, with edges on
-/// [`ROW_GRAIN`]/[`COL_GRAIN`], as colmat-rs's `gemm_tiled`). The columns of the grid are dealt
-/// to sub-teams, each of which deals its rows. The depth is never split, so every element is
-/// computed as on one thread.
+/// Runs a product as `plan` says: on one thread, `seq(dst, lhs, rhs)`; on a team of
+/// `plan.width()`, `seq` on each tile of the plan's grid over `dst` ([`tile_grid`]: the grid
+/// that packs the least operand per participant, with edges on [`ROW_GRAIN`]/[`COL_GRAIN`], as
+/// colmat-rs's `gemm_tiled`). The columns of the grid are dealt to sub-teams, each of which
+/// deals its rows. The depth is never split.
+///
+/// [`tile_grid`]: crate::utils::partition::tile_grid
+/// [`ROW_GRAIN`]: crate::utils::partition::ROW_GRAIN
+/// [`COL_GRAIN`]: crate::utils::partition::COL_GRAIN
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn split_product<T: ComplexField>(
+	plan: &GemmPlan,
 	dst: MatMut<'_, T, usize, usize>,
 	lhs: MatRef<'_, T, usize, usize>,
 	rhs: MatRef<'_, T, usize, usize>,
 	par: Par<'_>,
-	ns_per_mac: f64,
 	tile_req: impl Fn(usize, usize) -> StackReq,
 	stack: &mut MemStack,
 	seq: impl Sync
@@ -880,28 +947,16 @@ pub(crate) fn split_product<T: ComplexField>(
 	),
 ) {
 	use crate::utils::thread::{for_each, for_each_with_par};
-	let (m, n) = dst.shape();
-	let k = lhs.ncols();
-	let macs = m.saturating_mul(n).saturating_mul(k);
-	let width = crate::utils::cost::par_width_time(
-		&par,
-		crate::utils::cost::serial_time(macs, ns_per_mac),
-		1,
-	);
-	crate::utils::thread::with_width(par, width, |par| {
-		let width = if matches!(par, Par::Seq) {
-			1
-		} else {
-			par.degree()
-		};
-		let (rh, cw, nrow, ncol) = split_tiles(m, n, width);
-		if nrow * ncol == 1 {
-			return seq(dst, lhs, rhs, stack);
-		}
-		// one part of the stack per tile, in the order of the tiles (column-major over the
-		// grid), each large enough for every tile shape
-		let (bytes, tiles) = split_part_bytes(m, n, width, &tile_req);
-		let (parts, _) = stack.make_aligned_uninit::<u8>(bytes * tiles, 1);
+	let ((rh, cw), (nrow, ncol)) = (plan.tile, plan.grid);
+	if nrow * ncol == 1 {
+		return seq(dst, lhs, rhs, stack);
+	}
+	// one part of the stack per tile, in the order of the tiles (column-major over the grid),
+	// each large enough for every tile shape; taken before any tile runs, so a short stack
+	// panics before `dst` is written
+	let (bytes, tiles) = split_part_bytes(plan, &tile_req);
+	let (parts, _) = stack.make_aligned_uninit::<u8>(bytes * tiles, 1);
+	crate::utils::thread::with_width(par, plan.width, |par| {
 		let parts = StackParts {
 			buf: parts,
 			bytes,
@@ -961,10 +1016,10 @@ pub(crate) fn split_product<T: ComplexField>(
 
 /// `len` consecutive parts of `bytes` bytes of a stack buffer, dealt out with the tiles of
 /// [`split_product`] (a part of no bytes when the tiles take no scratch).
-struct StackParts<'a> {
-	buf: &'a mut [core::mem::MaybeUninit<u8>],
-	bytes: usize,
-	len: usize,
+pub(super) struct StackParts<'a> {
+	pub(super) buf: &'a mut [core::mem::MaybeUninit<u8>],
+	pub(super) bytes: usize,
+	pub(super) len: usize,
 }
 
 impl<'a> Producer for StackParts<'a> {
@@ -1001,7 +1056,7 @@ impl<'a> Producer for StackParts<'a> {
 }
 
 /// The parts of a [`StackParts`], in order.
-struct StackPartsIter<'a>(StackParts<'a>);
+pub(super) struct StackPartsIter<'a>(StackParts<'a>);
 
 impl<'a> Iterator for StackPartsIter<'a> {
 	type Item = &'a mut [core::mem::MaybeUninit<u8>];
