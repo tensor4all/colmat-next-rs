@@ -7,8 +7,10 @@
 //! `colmat-kernels`'s `NativeBackend` implements it for `f32`, `f64`, `c32` and `c64` with the
 //! kernels colmat-rs uses. Dispatch is static: a driver is monomorphised per backend.
 //!
-//! The trait holds one primitive so far, the matrix product (P1; design record §5). Its contract
-//! is what a driver may rely on whichever backend runs it:
+//! The trait holds the matrix product (P1; design record §5) and its triangular-output variant
+//! ([`Backend::gemmt_run`], the `herk`/`syrk` update; #66). The contract of the product is what
+//! a driver may rely on whichever backend runs it, and the triangular-output product keeps it
+//! on the lower triangle:
 //!
 //! - `dst` is `m x n`, `lhs` is `m x k`, `rhs` is `k x n`, with any strides; `dst` does not alias
 //!   `lhs` or `rhs` (the borrows guarantee it);
@@ -74,6 +76,31 @@ impl GemmCall {
 	}
 }
 
+/// The call a triangular-output plan is made for: the lower triangle of an `n x n` product of
+/// depth `k`, with the diagonal or without it (`strict`).
+///
+/// A backend computes the lower triangle only; the driver ([`crate::gemmt`]) reaches the upper
+/// one by transposing. Built with [`GemmtCall::new`], since fields may be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GemmtCall {
+	/// The rows and columns of `dst`, the rows of `lhs` and the columns of `rhs`.
+	pub n: usize,
+	/// The columns of `lhs` and the rows of `rhs`.
+	pub k: usize,
+	/// Whether the diagonal is left out (a strictly lower triangle).
+	pub strict: bool,
+}
+
+impl GemmtCall {
+	/// The call of the lower triangle of an `n x n` product of depth `k`, without the diagonal
+	/// when `strict`.
+	#[inline]
+	pub const fn new(n: usize, k: usize, strict: bool) -> Self {
+		Self { n, k, strict }
+	}
+}
+
 /// What an estimate tells a driver: the serial time of a plan, and the width it runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -95,8 +122,8 @@ impl Estimate {
 /// The primitives of a backend for `T`, each as a plan, scratch, estimate and run family (see
 /// the [module documentation](self) for the contract).
 ///
-/// So far the matrix product only (P1): `dst ← α·op(lhs)·op(rhs)` or
-/// `dst ← dst + α·op(lhs)·op(rhs)`.
+/// So far the matrix product (P1), `dst ← α·op(lhs)·op(rhs)` or `dst ← dst + α·op(lhs)·op(rhs)`,
+/// and the same product on the lower triangle of `dst` (`gemmt`).
 pub trait Backend<T: ComplexField>: Send + Sync {
 	/// The backend's choice for one matrix product. `Eq`, so that the conformance suite can
 	/// check that a plan is a function of its inputs (#60 step 3).
@@ -169,6 +196,81 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 			None => MemStack::new(&mut empty),
 		};
 		self.gemm_run(
+			plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
+		)
+	}
+
+	/// The backend's choice for one triangular-output product. `Eq` as [`Backend::GemmPlan`].
+	type GemmtPlan: Copy
+		+ PartialEq
+		+ Eq
+		+ core::fmt::Debug
+		+ Send
+		+ Sync
+		+ 'static;
+
+	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
+	fn gemmt_plan(&self, call: GemmtCall, par: ParShape) -> Self::GemmtPlan;
+
+	/// The scratch [`Backend::gemmt_run`] needs for `plan`.
+	fn gemmt_scratch(&self, plan: &Self::GemmtPlan) -> StackReq;
+
+	/// The serial time and the width of `plan`, for a driver's decisions.
+	fn gemmt_estimate(&self, plan: &Self::GemmtPlan) -> Estimate;
+
+	/// The lower triangle of the product, as `plan` says: `dst ← α·op(lhs)·op(rhs)` for
+	/// [`Accum::Replace`] and `dst ← dst + α·op(lhs)·op(rhs)` for [`Accum::Add`], on the entries
+	/// `i >= j` of `dst` (`i > j` for a strict call). The other entries of `dst` are neither read
+	/// nor written, and with `Replace` none is read. `dst` is `n x n`, `lhs` is `n x k` and `rhs`
+	/// is `k x n`; the rest of the contract is that of [`Backend::gemm_run`].
+	///
+	/// With `rhs = lhsᴴ` (or `lhsᵀ`) this is the update of a Hermitian (or symmetric) rank-`k`
+	/// product, `herk`/`syrk`.
+	///
+	/// # Panics
+	///
+	/// As [`Backend::gemm_run`]: when the views are not of `plan`'s call, or `par` is not of its
+	/// parallelism; when `stack` cannot hold [`Backend::gemmt_scratch`] of `plan`. Each before
+	/// `dst` is written.
+	#[allow(clippy::too_many_arguments)]
+	fn gemmt_run(
+		&self,
+		plan: &Self::GemmtPlan,
+		dst: MatMut<'_, T, usize, usize>,
+		accum: Accum,
+		lhs: MatRef<'_, T, usize, usize>,
+		conj_lhs: Conj,
+		rhs: MatRef<'_, T, usize, usize>,
+		conj_rhs: Conj,
+		alpha: &T,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	);
+
+	/// [`Backend::gemmt_run`] with working memory the backend finds itself, as
+	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
+	/// [`Backend::gemmt_scratch`] (nothing when it is empty) and calls [`Backend::gemmt_run`].
+	#[allow(clippy::too_many_arguments)]
+	fn gemmt_run_alloc(
+		&self,
+		plan: &Self::GemmtPlan,
+		dst: MatMut<'_, T, usize, usize>,
+		accum: Accum,
+		lhs: MatRef<'_, T, usize, usize>,
+		conj_lhs: Conj,
+		rhs: MatRef<'_, T, usize, usize>,
+		conj_rhs: Conj,
+		alpha: &T,
+		par: Par<'_>,
+	) {
+		let req = self.gemmt_scratch(plan);
+		let mut empty = [];
+		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
+		let stack = match &mut buf {
+			Some(buf) => MemStack::new(buf),
+			None => MemStack::new(&mut empty),
+		};
+		self.gemmt_run(
 			plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
 		)
 	}

@@ -40,6 +40,8 @@ use core::fmt::Debug;
 pub enum Primitive {
 	/// The matrix product ([`Backend::gemm_run`](crate::Backend::gemm_run)).
 	Gemm,
+	/// The triangular-output product ([`Backend::gemmt_run`](crate::Backend::gemmt_run)).
+	Gemmt,
 }
 
 /// A plan a backend can record: any `Debug` value with no borrows.

@@ -14,9 +14,16 @@
 //! names the backend only, and does not copy those gates. Whether those crates should take a
 //! chosen kernel instead is an open question of #52 (§10).
 //!
+//! [`GemmtPlan`] (the triangular-output product, #66) records its path ([`GemmtPath`]): on
+//! x86-64, `t4a-private-gemm-x86` into the triangle, with the number of column ranges of equal
+//! area a team cuts it into; elsewhere, the recursion of `colmat-primitives` over this backend's
+//! product.
+//!
 //! # Provenance
 //!
-//! The kernel calls are ported from colmat-rs at `71337cdc` (`faer/src/linalg/matmul/mod.rs`), a
+//! The kernel calls are ported from colmat-rs at `71337cdc` (`faer/src/linalg/matmul/mod.rs`;
+//! the triangular-output kernel and its area split from `faer/src/linalg/matmul/triangular.rs`
+//! at `45a5be2`), a
 //! fork of faer (<https://codeberg.org/sarah-quinones/faer>). faer is Copyright (c) 2026 sarah
 //! quiñones el kazdadi; the modifications in colmat-rs are Copyright (c) tensor4all
 //! contributors; both are distributed under the MIT licence, whose text is in this crate's
@@ -35,4 +42,4 @@ use colmat_base::*;
 
 mod native;
 
-pub use native::{GemmPath, GemmPlan, NativeBackend};
+pub use native::{GemmPath, GemmPlan, GemmtPath, GemmtPlan, NativeBackend};

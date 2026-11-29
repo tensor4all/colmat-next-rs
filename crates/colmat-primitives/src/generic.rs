@@ -22,8 +22,9 @@
 //! - the dot product and the kernels run their arithmetic as colmat-rs does (four accumulators
 //!   for a dot product, `KC`/`NC` blocking), so their rounding is the same.
 
-use crate::backend::{Backend, Estimate, GemmCall};
+use crate::backend::{Backend, Estimate, GemmCall, GemmtCall};
 use crate::col::{ColMut, ColRef};
+use crate::gemmt::{RecursivePlan, recursive_scratch, run_recursive};
 use crate::mat::{AsMatMut, MatMut, MatRef};
 use crate::row::RowRef;
 use crate::split::{TilePlan, split_product};
@@ -748,6 +749,57 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::Gemm, plan);
 		run_generic(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par)
+	}
+
+	type GemmtPlan = RecursivePlan;
+
+	/// The recursion of [`crate::gemmt`] over this backend's product.
+	#[inline]
+	fn gemmt_plan(&self, call: GemmtCall, par: ParShape) -> RecursivePlan {
+		RecursivePlan::new::<T>(call, par, generic_ns_per_mac::<T>())
+	}
+
+	/// Empty: the generic product takes no scratch, nor does the recursion (its buffers of
+	/// order 16 are on the call stack), apart from the depth split of a matrix-vector product,
+	/// which a triangle never runs (its blocks have at least 8 rows and columns).
+	fn gemmt_scratch(&self, plan: &RecursivePlan) -> StackReq {
+		recursive_scratch::<T, _>(self, plan)
+	}
+
+	#[inline]
+	fn gemmt_estimate(&self, plan: &RecursivePlan) -> Estimate {
+		plan.estimate()
+	}
+
+	fn gemmt_run(
+		&self,
+		plan: &RecursivePlan,
+		dst: MatMut<'_, T, usize, usize>,
+		accum: Accum,
+		lhs: MatRef<'_, T, usize, usize>,
+		conj_lhs: Conj,
+		rhs: MatRef<'_, T, usize, usize>,
+		conj_rhs: Conj,
+		alpha: &T,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) {
+		plan.check(&dst, &lhs, &rhs, &par);
+		#[cfg(feature = "trace-plans")]
+		crate::trace::note(crate::trace::Primitive::Gemmt, plan);
+		run_recursive(
+			self,
+			plan,
+			dst,
+			accum,
+			lhs,
+			conj_lhs,
+			rhs,
+			conj_rhs,
+			alpha,
+			par,
+			Some(stack),
+		)
 	}
 }
 

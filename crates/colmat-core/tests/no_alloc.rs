@@ -8,6 +8,7 @@
 //! first use and on repeated calls of growing shape.
 
 use colmat_core::layout::copy_across_layouts;
+use colmat_core::linalg::gemmt::{Triangle, gemmt_scratch, gemmt_with_scratch};
 use colmat_core::linalg::matmul::{matmul_scratch, matmul_with_scratch};
 use colmat_core::perm::{
 	Perm, permute_cols_in_place, permute_rows_in_place,
@@ -246,6 +247,47 @@ fn check_native_matmul(mut par: Par<'_>, first_call: bool) {
 	}
 }
 
+/// The triangular-output product on the native backend (#66): its recursion over the packed
+/// products on aarch64, and `t4a-private-gemm-x86` into the triangle, cut by area on a team, on
+/// x86-64. Every product of the recursion, and every part of the area split, takes its packing
+/// memory from the stack, so nothing is allocated from a thread's first call on.
+fn check_native_gemmt(mut par: Par<'_>) {
+	let degree = par.degree();
+	// a triangle computed whole, one the recursion halves a few times, and one large enough for
+	// a team to pay
+	let shapes = [(9usize, 13usize), (70, 33), (400, 300)];
+	for (n, k) in shapes {
+		let a = Mat::from_fn(n, k, |i, j| (i + 3 * j) as f64);
+		let mut c = Mat::<f64>::zeros(n, n);
+		for triangle in [Triangle::Lower, Triangle::StrictUpper] {
+			let mut buf = MemBuffer::new(gemmt_scratch::<f64>(
+				n,
+				k,
+				triangle.is_strict(),
+				par.shape(),
+			));
+			let n_alloc = allocations(|| {
+				gemmt_with_scratch(
+					c.as_mut(),
+					triangle,
+					Accum::Add,
+					a.as_ref(),
+					Conj::No,
+					a.as_ref().transpose(),
+					Conj::No,
+					2.0,
+					par.reborrow(),
+					MemStack::new(&mut buf),
+				)
+			});
+			assert_eq!(
+				n_alloc, 0,
+				"native gemmt f64 {n}x{n}x{k} {triangle:?} on {degree}"
+			);
+		}
+	}
+}
+
 /// Runs `f` on `Par::Seq` and on marked teams of 2 and 4, each on fresh threads (a new thread
 /// for `Seq`, a new pool for a team), so that nothing a previous check warmed up is reused.
 fn on_fresh_threads(f: fn(Par<'_>)) {
@@ -300,6 +342,11 @@ fn native_matmul_allocates_nothing_after_a_warm_up() {
 #[test]
 fn native_matmul_allocates_nothing_from_the_first_call() {
 	on_fresh_threads(|par| check_native_matmul(par, true));
+}
+
+#[test]
+fn native_gemmt_allocates_nothing_from_the_first_call() {
+	on_fresh_threads(check_native_gemmt);
 }
 
 /// Runs `f` on a team of `width` participants whose members are marked as participating.

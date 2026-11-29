@@ -15,6 +15,7 @@
 use super::*;
 use crate::mat::{AsMatMut, AsMatRef};
 use crate::{Mat, Shape};
+use colmat_primitives::GemmtCall;
 use colmat_primitives::conformance::{Rng, Scalar};
 #[cfg(all(feature = "threadteam", not(miri)))]
 use colmat_primitives::conformance::{abs, reference};
@@ -171,9 +172,9 @@ impl TestScalar for c32 {
 /// covers under Miri; they are skipped there to keep those jobs within their limit (#21).
 mod suite {
 	use super::*;
-	colmat_primitives::gemm_conformance_tests!(NativeBackend; on_f64: f64, on_c64: c64);
+	colmat_primitives::backend_conformance_tests!(NativeBackend; on_f64: f64, on_c64: c64);
 	#[cfg(not(miri))]
-	colmat_primitives::gemm_conformance_tests!(NativeBackend; on_f32: f32, on_c32: c32);
+	colmat_primitives::backend_conformance_tests!(NativeBackend; on_f32: f32, on_c32: c32);
 }
 
 /// The convenience entries agree with [`matmul_with_scratch`], and `matmul` reads the
@@ -707,6 +708,145 @@ fn heavy_planned_product_is_mains_c64() {
 fn heavy_planned_product_is_mains_c32() {
 	let widths: Vec<usize> = (1..=8).collect();
 	planned_product_is_mains::<c32>("c32", &plan_shapes::<c32>(), &widths);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The triangular-output product (#66)
+
+/// The plan of the triangular-output product takes `t4a-private-gemm-x86` into the triangle on
+/// an x86-64 host whose product takes it, and the recursion elsewhere. On one thread the kernel
+/// runs in one part; on a team of four a triangle of order 512 and depth 256 is cut into
+/// several parts of equal area (x86-64) or runs the recursion on the team.
+#[cfg(not(miri))]
+#[test]
+fn the_gemmt_plan_takes_the_host_path() {
+	let x86 = match packed_path() {
+		GemmPath::X86Avx2 => Some(GemmtPath::X86Avx2),
+		GemmPath::X86Avx512 => Some(GemmtPath::X86Avx512),
+		_ => None,
+	};
+	for strict in [false, true] {
+		let call = GemmtCall::new(512, 256, strict);
+		let seq =
+			Backend::<f64>::gemmt_plan(&NativeBackend, call, ParShape::Seq);
+		assert_eq!(seq.path(), x86.unwrap_or(GemmtPath::Recursive));
+		assert_eq!((seq.width(), seq.parts()), (1, 1));
+		#[cfg(feature = "threadteam")]
+		{
+			let team = Backend::<f64>::gemmt_plan(
+				&NativeBackend,
+				call,
+				ParShape::team(4),
+			);
+			assert_eq!(team.path(), seq.path());
+			assert!(team.width() > 1, "{team:?}");
+			if x86.is_some() {
+				assert_eq!(team.parts(), team.width(), "{team:?}");
+			} else {
+				assert_eq!((team.width(), team.parts()), (4, 1), "{team:?}");
+			}
+		}
+	}
+}
+
+/// A triangle large enough to pay runs on the team, through both entries, on the host's path:
+/// the area split of `t4a-private-gemm-x86` (x86-64) or the recursion's joins.
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+fn a_large_gemmt_runs_on_the_team() {
+	use crate::utils::team::{stats, with_team};
+	use colmat_primitives::gemmt::{
+		Triangle, gemmt_scratch, gemmt_with_conj, gemmt_with_scratch,
+	};
+	let (n, k) = (512, 256);
+	let mut rng = Rng(47);
+	let a = Mat::<f64>::from_fn(n, k, |_, _| rng.next());
+	for stacked in [false, true] {
+		let ran = with_team(4, |par| {
+			let mut dst = Mat::<f64>::zeros(n, n);
+			let mut buf = MemBuffer::new(gemmt_scratch::<f64, _>(
+				&NativeBackend,
+				n,
+				k,
+				false,
+				par.shape(),
+			));
+			stats::enable(true);
+			let _ = stats::take();
+			if stacked {
+				gemmt_with_scratch(
+					&NativeBackend,
+					&mut dst,
+					Triangle::Lower,
+					Accum::Replace,
+					&a,
+					Conj::No,
+					a.transpose(),
+					Conj::No,
+					1.0,
+					par,
+					MemStack::new(&mut buf),
+				);
+			} else {
+				gemmt_with_conj(
+					&NativeBackend,
+					&mut dst,
+					Triangle::Lower,
+					Accum::Replace,
+					&a,
+					Conj::No,
+					a.transpose(),
+					Conj::No,
+					1.0,
+					par,
+				);
+			}
+			stats::enable(false);
+			let s = stats::take();
+			s.run.iter().skip(2).sum::<usize>()
+				+ s.split.iter().skip(2).sum::<usize>()
+		});
+		assert!(ran > 0, "stacked {stacked}: the team path did not run");
+	}
+}
+
+/// With `trace-plans`, the triangular-output product records its own plan first, then the plans
+/// of the products its recursion runs (none on the x86-64 kernel).
+#[cfg(all(feature = "trace-plans", not(miri)))]
+#[test]
+fn the_trace_records_the_gemmt_plan() {
+	use colmat_primitives::gemmt::{Triangle, gemmt};
+	use colmat_primitives::trace::{Primitive, record};
+	let a = Mat::<f64>::from_fn(40, 8, |i, j| (i + j) as f64);
+	let mut c = Mat::<f64>::zeros(40, 40);
+	let ((), plans) = record(|| {
+		gemmt(
+			&NativeBackend,
+			&mut c,
+			Triangle::StrictLower,
+			Accum::Replace,
+			&a,
+			a.transpose(),
+			1.0,
+			Par::Seq,
+		)
+	});
+	assert_eq!(plans[0].primitive(), Primitive::Gemmt);
+	let plan = *plans[0].plan::<GemmtPlan>().unwrap();
+	assert_eq!(
+		plan,
+		Backend::<f64>::gemmt_plan(
+			&NativeBackend,
+			GemmtCall::new(40, 8, true),
+			ParShape::Seq
+		)
+	);
+	if plan.path() == GemmtPath::Recursive {
+		assert!(plans[1..].iter().all(|p| p.primitive() == Primitive::Gemm));
+		assert!(plans.len() > 1, "{plans:?}");
+	} else {
+		assert_eq!(plans.len(), 1, "{plans:?}");
+	}
 }
 
 /// With `trace-plans`, each product that reaches the backend records its plan once, on the
