@@ -1,0 +1,54 @@
+[package]
+name = "colmat-kernels"
+version = "0.0.0"
+description = "The native backend (NativeBackend) of f32, f64, c32 and c64 for colmat-next (trial): nano-gemm, t4a-gemm and t4a-private-gemm-x86."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+colmat-traits = { path = "../colmat-traits", default-features = false }
+colmat-base = { path = "../colmat-base", default-features = false }
+colmat-primitives = { path = "../colmat-primitives", default-features = false }
+dyn-stack.workspace = true
+equator.workspace = true
+reborrow.workspace = true
+nano-gemm.workspace = true
+gemm.workspace = true
+t4a-gemm-common.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+t4a-private-gemm-x86 = { workspace = true, optional = true }
+
+[dev-dependencies]
+colmat-base = { path = "../colmat-base", default-features = false, features = ["test-support"] }
+
+[features]
+default = ["std", "threadteam", "apple-sme"]
+std = [
+	"colmat-traits/std",
+	"colmat-base/std",
+	"colmat-primitives/std",
+	"dyn-stack/std",
+	"nano-gemm/std",
+	"gemm/std",
+	"dep:t4a-private-gemm-x86",
+	"t4a-private-gemm-x86?/std",
+]
+# The SME kernels of `t4a-gemm` on Apple M4 and later, behind runtime detection (#23, answer
+# (3)). The `experimental-apple-amx` kernels are not enabled.
+apple-sme = [
+	"std",
+	"colmat-base/apple-sme",
+	"gemm/apple-sme",
+	"t4a-gemm-common/apple-sme",
+]
+# The parallel route of `colmat-base` (#20).
+threadteam = ["std", "colmat-base/threadteam", "colmat-primitives/threadteam"]
+# Records the plans this backend runs (`colmat_primitives::trace`, #59).
+trace-plans = ["std", "colmat-primitives/trace-plans"]
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 [package]
 name = "colmat-core"
 version = "0.0.0"
-description = "The matrix product with its kernel hook for colmat-next (trial), on the views and the execution layer of colmat-base, which it re-exports."
+description = "The default entries of the matrix product for colmat-next (trial): each scalar's default backend (DefaultBackend), over colmat-base, colmat-primitives and colmat-kernels, which it re-exports."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,42 +11,35 @@ publish.workspace = true
 [dependencies]
 colmat-traits = { path = "../colmat-traits", default-features = false }
 colmat-base = { path = "../colmat-base", default-features = false }
+colmat-primitives = { path = "../colmat-primitives", default-features = false }
+colmat-kernels = { path = "../colmat-kernels", default-features = false }
 dyn-stack.workspace = true
-equator.workspace = true
-reborrow.workspace = true
-nano-gemm.workspace = true
-gemm.workspace = true
-t4a-gemm-common.workspace = true
+# The team of `tests/no_alloc.rs`; the parallel route itself is in `colmat-base`.
 threadteam = { workspace = true, optional = true }
-
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-t4a-private-gemm-x86 = { workspace = true, optional = true }
-
-[dev-dependencies]
-colmat-base = { path = "../colmat-base", default-features = false, features = ["test-support"] }
-proptest.workspace = true
 
 [features]
 default = ["std", "threadteam", "apple-sme"]
 std = [
 	"colmat-traits/std",
 	"colmat-base/std",
+	"colmat-primitives/std",
+	"colmat-kernels/std",
 	"dyn-stack/std",
-	"nano-gemm/std",
-	"gemm/std",
-	"dep:t4a-private-gemm-x86",
-	"t4a-private-gemm-x86?/std",
 ]
 # The SME kernels of `t4a-gemm` on Apple M4 and later, behind runtime detection (#23, answer
 # (3)). The `experimental-apple-amx` kernels are not enabled.
-apple-sme = [
-	"std",
-	"colmat-base/apple-sme",
-	"gemm/apple-sme",
-	"t4a-gemm-common/apple-sme",
-]
+apple-sme = ["std", "colmat-kernels/apple-sme"]
 # The parallel route: `Par::Team` runs its regions on a threadteam team (#20).
-threadteam = ["std", "colmat-base/threadteam", "dep:threadteam"]
+threadteam = [
+	"std",
+	"colmat-base/threadteam",
+	"colmat-primitives/threadteam",
+	"colmat-kernels/threadteam",
+	"dep:threadteam",
+]
+# A thread-local trace of the plans the primitives ran (`colmat_core::trace`, #59). Off by
+# default; without it nothing is recorded and nothing is compiled.
+trace-plans = ["std", "colmat-primitives/trace-plans", "colmat-kernels/trace-plans"]
 
 [lints]
 workspace = true

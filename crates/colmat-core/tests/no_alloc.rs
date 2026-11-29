@@ -144,7 +144,7 @@ fn check(mut par: Par<'_>) {
 /// The paths of the matrix product (#23) that allocate nothing from the first call: the
 /// driver's matrix-vector (both layouts) and rank-one kernels, and `nano-gemm` for small
 /// products. The operands are laid out so that each shape takes the path it names.
-fn check_matmul<T: colmat_core::kernels::KernelField + Copy>(
+fn check_matmul<T: colmat_core::DefaultBackend + Copy>(
 	mut par: Par<'_>,
 	v: impl Fn(usize) -> T,
 ) {

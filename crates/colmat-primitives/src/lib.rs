@@ -1,0 +1,46 @@
+//! The backend of the BLAS-like primitives for colmat-next (trial): the [`Backend`] trait, the
+//! generic backend ([`GenericBackend`]), and the matrix-product driver over any backend
+//! ([`matmul`]).
+//!
+//! Step 2 of the backend boundary (#60, `docs/design/kernel-selection.md` §11.6): a backend is a
+//! value passed to the drivers, not a type the scalar names, so a third party can replace the
+//! kernels of `f64` without a scalar type of its own. The trait holds the matrix product only so
+//! far; level-2 and the other level-3 primitives join it as #54 reaches them. The native backend
+//! of `f32`, `f64`, `c32` and `c64` is in `colmat-kernels`, and the entries on each scalar's
+//! default backend are in `colmat-core`.
+//!
+//! - [`backend`]: the trait, its contract, the call and the estimate;
+//! - [`generic`]: [`GenericBackend`] and the generic kernels;
+//! - [`split`]: the team split of a product, which a backend may use for its plan;
+//! - [`matmul`]: the driver;
+//! - `trace` (feature `trace-plans`): the plans that ran.
+//!
+//! # Provenance
+//!
+//! The generic kernels and the driver are ported from colmat-rs at `71337cdc`
+//! (`faer/src/linalg/matmul/mod.rs`), a fork of faer (<https://codeberg.org/sarah-quinones/faer>).
+//! faer is Copyright (c) 2026 sarah quiñones el kazdadi; the modifications in colmat-rs are
+//! Copyright (c) tensor4all contributors; both are distributed under the MIT licence, whose text
+//! is in this crate's `LICENSE-faer` (see also `NOTICE`). Each module states what it ports and
+//! what was changed.
+#![cfg_attr(not(feature = "std"), no_std)]
+#![allow(non_snake_case)]
+#![warn(rustdoc::broken_intra_doc_links)]
+
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+// The views, the execution layer and their macros, reached as `crate::...` by the ported code.
+#[allow(unused_imports)]
+use colmat_base::*;
+
+pub mod backend;
+pub mod generic;
+pub mod matmul;
+pub mod split;
+#[cfg(feature = "trace-plans")]
+pub mod trace;
+
+pub use backend::{Backend, Estimate, GemmCall};
+pub use generic::GenericBackend;

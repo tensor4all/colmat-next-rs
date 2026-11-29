@@ -80,6 +80,10 @@ colmat   colmat-xprec    factorisations | Df64 scalar support and Df64 kernels
   model, the workspace and the host probe are in `colmat-base`, below `colmat-core`, which keeps
   the hooks and the kernels and re-exports `colmat-base`. The host probe moved with the cost model
   that reads it; §11.3 places it in `colmat-kernels` later.
+- Since step 2 of #60, the kernels are a backend value: `colmat-primitives` holds `Backend<T>`,
+  `GenericBackend` and the drivers over any backend, `colmat-kernels` holds `NativeBackend`, and
+  `colmat-core` keeps the entries on each scalar's default backend (`DefaultBackend`, proposed in
+  this trial) and re-exports the crates below it.
 
 ## 5. Boundaries proposed for the first slice
 
@@ -111,7 +115,13 @@ until recorded in meta.
   associated-type defaults, so the "default" is a line each scalar writes: `GenericKernels` (every
   hook for every scalar) or `NativeKernels` (`f32`, `f64`, `c32`, `c64`). The matrix product's
   driver keeps the empty, vector and rank-one cases on the generic kernels and hands the rest to
-  the provider. The triangular-output variant is not in #23.
+  the provider. The triangular-output variant is not in #23. Since #59 the hook is a plan,
+  scratch and run triple (`Gemm::plan`, `scratch`, `estimate`, `run`, `run_alloc`): the plan
+  fixes the path, the team width and the tile grid once per call, from the shape and the
+  `ParShape`, and the scratch query and the run both read it (`kernel-selection.md` §4, in #52).
+  Since #60 (step 2) the provider is a value passed to the drivers instead (`Backend<T>` in
+  `colmat-primitives`, `kernel-selection.md` §11.2): `ComplexField::Kernels`, `Gemm<T>` and
+  `KernelField` are gone, and the default above is `colmat-core`'s `DefaultBackend`.
 - **Cost.** A hook's provider declares its rate per kernel family. The cost model reads the row of
   the selected (host class, scalar, kernel), with a ratio to `f64` as fallback. Block sizes and
   recursion crossovers are derived from the same row, not from literals in drivers. The fallback
@@ -131,7 +141,7 @@ until recorded in meta.
   take their packing memory from the caller's stack in `matmul_with_scratch` (#34; it was the
   exception of #23 until their `gemm_with_stack` entries). Proposed in this trial (#34): the
   allocating entries `matmul` and `matmul_with_conj` let the provider find its memory itself
-  (`Gemm::gemm_alloc`), which for these kernels means their thread-locals, so a small product
+  (`Gemm::run_alloc`), which for these kernels means their thread-locals, so a small product
   does not pay for sizing and allocating a stack on every call. On x86-64,
   `t4a-private-gemm-x86` asks for about twice the L3 size per participant whatever the shape;
   that request reaches only a caller of `matmul_with_scratch`, and the rustdoc of

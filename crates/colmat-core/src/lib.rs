@@ -1,31 +1,38 @@
-//! The matrix product of colmat-next (trial) and its kernel hook.
+//! The default entries of colmat-next (trial): the matrix product on each scalar's default
+//! backend ([`DefaultBackend`]).
 //!
-//! [`linalg::matmul`] is the driver, which hands the packed products to the
-//! scalar's kernel provider through the [`kernels::Gemm`] hook (#23, design
-//! record §5 "Kernel hooks"), with the generic kernels for every scalar and
-//! the native ones for `f32`, `f64`, `c32` and `c64`.
+//! The layers below are re-exported here, so `colmat_core::...` paths reach all of them:
 //!
-//! The views, the execution layer and the host probe are in `colmat-base`
-//! (step 1 of the backend boundary, #60), re-exported here unchanged, so
-//! `colmat_core::Mat`, `colmat_core::Par` and the other paths keep working.
+//! - `colmat-base` (re-exported at the root): the views, the execution layer and the host probe
+//!   (step 1 of #60);
+//! - `colmat-primitives` ([`backend`], [`generic`], [`split`], and `trace` with the feature
+//!   `trace-plans`): the [`Backend`] trait, the generic backend and the driver over any backend
+//!   (step 2 of #60);
+//! - `colmat-kernels` ([`NativeBackend`] and its plan): the native backend of `f32`, `f64`, `c32`
+//!   and `c64`.
 //!
-//! # Provenance
-//!
-//! The product is ported from colmat-rs at `71337cdc` (`faer/src/linalg/matmul/mod.rs`), a fork
-//! of faer (<https://codeberg.org/sarah-quinones/faer>). faer is Copyright (c) 2026 sarah quiñones
-//! el kazdadi; the modifications in colmat-rs are Copyright (c) tensor4all contributors; both are
-//! distributed under the MIT licence, whose text is in this crate's `LICENSE-faer` (see also
-//! `NOTICE`). Each module states what it ports and what was changed.
+//! [`linalg::matmul`] holds the product's entries on the default backend; `colmat-primitives`'s
+//! [`matmul`](colmat_primitives::matmul) holds the same entries for a backend the caller passes.
+//! How the facade picks the default backend of a scalar is an open question of #60;
+//! [`DefaultBackend`] is the answer proposed in this trial.
 #![cfg_attr(not(feature = "std"), no_std)]
-#![allow(non_snake_case)]
 #![warn(rustdoc::broken_intra_doc_links)]
-
-extern crate alloc;
-#[cfg(feature = "std")]
-extern crate std;
 
 #[doc(no_inline)]
 pub use colmat_base::*;
 
-pub mod kernels;
+#[cfg(feature = "trace-plans")]
+#[doc(no_inline)]
+pub use colmat_primitives::trace;
+#[doc(no_inline)]
+pub use colmat_primitives::{
+	Backend, Estimate, GemmCall, GenericBackend, backend, generic, split,
+};
+
+#[doc(no_inline)]
+pub use colmat_kernels::{GemmPath, GemmPlan, NativeBackend};
+
+mod default_backend;
 pub mod linalg;
+
+pub use default_backend::DefaultBackend;

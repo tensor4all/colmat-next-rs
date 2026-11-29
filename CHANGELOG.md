@@ -18,6 +18,31 @@ All notable changes are recorded here. The format follows
   `colmat-core` the strided test matrices and the team gate and counters they used. CI checks
   `colmat-base`'s feature combinations, runs Miri over it, runs Kani on it, and mutates it with the
   tests of the whole workspace.
+- `colmat-primitives`, `colmat-kernels` (#60, step 2; absorbs #59): the kernels are a backend
+  passed to the driver, not a provider named by the scalar. `ComplexField::Kernels`,
+  `GenericKernels`, `NativeKernels`, the `Gemm<T>` hook and `KernelField` are removed.
+  `colmat-primitives` holds the `Backend<T>` trait, with the matrix product as a plan, scratch,
+  estimate and run family (`gemm_plan(GemmCall, ParShape)`, `gemm_scratch`, `gemm_estimate`,
+  `gemm_run`, `gemm_run_alloc`, each taking `&self`), `GenericBackend`, the team split a backend
+  may plan with (`split::TilePlan`), and the driver (`matmul::{matmul, matmul_with_conj,
+  matmul_with_scratch, matmul_scratch}`, each taking the backend first). `colmat-kernels` holds
+  `NativeBackend` for `f32`, `f64`, `c32` and `c64`, whose `GemmPlan` records the path
+  (`GemmPath`), the width and the tile grid. A plan's width is the one the product took at run
+  time before, now computed from the `ParShape`, so every product runs on the same kernel, width
+  and tiles, bit for bit (a test-only copy of the previous path checks this: a few shapes at
+  widths 1, 2 and 4 on every pull request, every shape at widths 1 to 8 nightly as
+  `heavy_planned_product_is_mains_*`). The scratch of a
+  team product covers the plan's width only, so `matmul_scratch` can only shrink. `gemm_run`
+  panics, before writing, when `par` is not of the plan's `ParShape` or the views are not of its
+  call. The plan names the backend, not the kernel of each tile, which `t4a-gemm` and
+  `t4a-private-gemm-x86` still choose themselves.
+- `colmat-core` (#60, step 2): keeps the entries `linalg::matmul::{matmul, matmul_with_conj,
+  matmul_with_scratch, matmul_scratch}`, now on the scalar's default backend
+  (`DefaultBackend`, implemented for `f32`, `f64`, `c32` and `c64` on `NativeBackend`; proposed
+  in this trial, an open question of #60). Their signatures keep their arguments; the bound is
+  `T: DefaultBackend` instead of `T: KernelField`. It re-exports `colmat-base`, the backend
+  items of `colmat-primitives` and `colmat-kernels`'s backend. The matrix-product tests moved
+  to `colmat-kernels`.
 
 - `colmat-core` (#55): `host::info()` returns a `HostInfo`, decided once per process: the x86-64
   features (`avx2_fma`, `avx512f`), the aarch64 ones (`neon`, `fcma`, and SME for `f64` and
@@ -112,6 +137,11 @@ All notable changes are recorded here. The format follows
   `Array::as_mut` returns a slice borrowed from the array.
 
 ### Added
+
+- `colmat-primitives` (#59, #60): the `trace-plans` feature (off by default, forwarded by
+  `colmat-kernels` and `colmat-core`) and `trace`: `trace::record(f)` returns the plans the
+  backends ran on the calling thread during `f`, each with its primitive and its plan,
+  type-erased (`TracedPlan::plan::<P>()`); a backend records with `trace::note`.
 
 - `colmat-core` and `colmat-traits` (#23): the matrix product and its kernel hook (P1).
   - `colmat-traits`: `ComplexField::Kernels` names a scalar's kernel provider (S2):
