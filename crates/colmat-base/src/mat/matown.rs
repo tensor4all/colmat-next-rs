@@ -716,7 +716,7 @@ impl<T, Rows: Shape, Cols: Shape> Mat<T, Rows, Cols> {
 	/// # Examples
 	///
 	/// ```
-	/// use colmat_core::Mat;
+	/// use colmat_base::Mat;
 	/// let mut matrix = Mat::<f64>::with_capacity(9, 3);
 	/// let rows = matrix.row_capacity();
 	/// let pointer = matrix.as_ptr();
@@ -737,7 +737,7 @@ impl<T, Rows: Shape, Cols: Shape> Mat<T, Rows, Cols> {
 	/// # Examples
 	///
 	/// ```
-	/// use colmat_core::Mat;
+	/// use colmat_base::Mat;
 	/// let mut matrix = Mat::<f64>::with_capacity(3, 9);
 	/// let cols = matrix.col_capacity();
 	/// let pointer = matrix.as_ptr();

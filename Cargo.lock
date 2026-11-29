@@ -77,7 +77,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "colmat-core"
+name = "colmat-base"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
@@ -85,8 +85,22 @@ dependencies = [
  "dyn-stack",
  "equator 0.6.0",
  "generativity",
- "nano-gemm",
  "num-complex",
+ "proptest",
+ "reborrow",
+ "t4a-gemm-common",
+ "threadteam",
+]
+
+[[package]]
+name = "colmat-core"
+version = "0.0.0"
+dependencies = [
+ "colmat-base",
+ "colmat-traits",
+ "dyn-stack",
+ "equator 0.6.0",
+ "nano-gemm",
  "proptest",
  "reborrow",
  "t4a-gemm",

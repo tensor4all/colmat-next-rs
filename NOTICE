@@ -1,7 +1,8 @@
 colmat-next-rs is a trial rebuild of colmat (https://github.com/tensor4all/colmat-rs).
 
 Ported material
-  Code in crates/colmat-traits and crates/colmat-core is ported from colmat-rs
+  Code in crates/colmat-traits, crates/colmat-base and crates/colmat-core is
+  ported from colmat-rs
   (https://github.com/tensor4all/colmat-rs), which is a fork of faer:
 
     faer

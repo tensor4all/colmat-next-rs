@@ -3,7 +3,7 @@
 //! Each harness proves, for every input within its stated bound, a claim
 //! that a `// SAFETY:` comment of this crate relies on, or (#20) that the
 //! split arithmetic of the execution layer cuts its range exactly. Run with
-//! `cargo kani -p colmat-core`. Kani does not model unwinding or the
+//! `cargo kani -p colmat-base`. Kani does not model unwinding or the
 //! Stacked/Tree Borrows aliasing rules, so panic safety and aliasing stay
 //! with Miri (`heavy-tests.yml`).
 

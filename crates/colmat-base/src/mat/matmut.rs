@@ -322,7 +322,7 @@ impl<'a, T, Rows: Shape, Cols: Shape, RStride: Stride, CStride: Stride>
 	/// # example
 	///
 	/// ```
-	/// use colmat_core::{MatMut, mat};
+	/// use colmat_base::{MatMut, mat};
 	/// // row major matrix with 2 rows, 3 columns, with a column at the end that we want to skip.
 	/// // the row stride is the pointer offset from the address of 1.0 to the address of 4.0,
 	/// // which is 4
@@ -1730,7 +1730,7 @@ impl<'a, T, Rows: Shape, Cols: Shape> MatMut<'a, T, Rows, Cols> {
 	///
 	/// # example
 	/// ```
-	/// use colmat_core::{MatMut, mat};
+	/// use colmat_base::{MatMut, mat};
 	/// let mut slice = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0_f64];
 	/// let view = MatMut::from_column_major_slice_mut(&mut slice, 3, 2);
 	/// let expected = mat![[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]];
@@ -1814,7 +1814,7 @@ impl<'a, T, Rows: Shape, Cols: Shape> MatMut<'a, T, Rows, Cols> {
 	///
 	/// # example
 	/// ```
-	/// use colmat_core::{MatMut, mat};
+	/// use colmat_base::{MatMut, mat};
 	/// let mut slice = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0_f64];
 	/// let view = MatMut::from_row_major_slice_mut(&mut slice, 3, 2);
 	/// let expected = mat![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];

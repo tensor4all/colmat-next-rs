@@ -1,0 +1,44 @@
+[package]
+name = "colmat-base"
+version = "0.0.0"
+description = "Matrix views, iteration, layout copies, the host probe and the execution layer (Par, team skeletons, cost model, workspace) for colmat-next (trial)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+colmat-traits = { path = "../colmat-traits", default-features = false }
+num-complex.workspace = true
+bytemuck.workspace = true
+dyn-stack.workspace = true
+equator.workspace = true
+generativity.workspace = true
+reborrow.workspace = true
+# The host probe (`host.rs`, #55) reads `t4a-gemm`'s SME and cache probes. Its `std` feature is
+# left to `t4a-gemm` (through `colmat-core`), so the two always agree.
+t4a-gemm-common.workspace = true
+threadteam = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[features]
+default = ["std", "threadteam", "apple-sme"]
+std = [
+	"colmat-traits/std",
+	"num-complex/std",
+	"dyn-stack/std",
+]
+# The host probe asks `t4a-gemm` whether the SME kernels may run (Apple M4 and later). Enabled
+# through `colmat-core`'s `apple-sme`, which turns on the kernels themselves.
+apple-sme = ["std", "t4a-gemm-common/apple-sme"]
+# The parallel route: `Par::Team` runs its regions on a threadteam team (#20).
+threadteam = ["std", "dep:threadteam"]
+# The strided test matrices of `test_support`, for the tests of the crates above this one. Not
+# an API.
+test-support = []
+
+[lints]
+workspace = true

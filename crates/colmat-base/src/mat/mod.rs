@@ -129,7 +129,7 @@ pub type MatRef<
 /// original variable unusable
 ///
 /// ```compile_fail
-/// use colmat_core::{Mat, MatMut};
+/// use colmat_base::{Mat, MatMut};
 ///
 /// fn takes_matmut(view: MatMut<'_, f64>) {}
 ///
@@ -146,7 +146,7 @@ pub type MatRef<
 /// [`reborrow::Reborrow`]
 ///
 /// ```
-/// use colmat_core::{Mat, MatMut, MatRef};
+/// use colmat_base::{Mat, MatMut, MatRef};
 /// use reborrow::*;
 /// fn takes_matmut(view: MatMut<'_, f64>) {}
 /// fn takes_matref(view: MatRef<'_, f64>) {}

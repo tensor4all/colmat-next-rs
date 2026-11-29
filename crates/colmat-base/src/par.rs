@@ -20,7 +20,7 @@ use core::num::NonZeroUsize;
 /// (workspace requirements, thresholds) use [`ParShape`] or [`Par::degree`].
 ///
 /// ```
-/// use colmat_core::{Par, ParShape};
+/// use colmat_base::{Par, ParShape};
 /// // sizes are plain values
 /// fn is_copy<T: Copy>() {}
 /// is_copy::<ParShape>();
@@ -35,21 +35,21 @@ use core::num::NonZeroUsize;
 ///
 /// ```compile_fail
 /// fn is_copy<T: Copy>() {}
-/// is_copy::<colmat_core::Par<'static>>();
+/// is_copy::<colmat_base::Par<'static>>();
 /// ```
 ///
 /// Not `Clone`:
 ///
 /// ```compile_fail
 /// fn is_clone<T: Clone>() {}
-/// is_clone::<colmat_core::Par<'static>>();
+/// is_clone::<colmat_base::Par<'static>>();
 /// ```
 ///
 /// A phase that takes the parallelism consumes it:
 ///
 /// ```compile_fail
-/// fn phase(_: colmat_core::Par<'_>) {}
-/// let par = colmat_core::Par::Seq;
+/// fn phase(_: colmat_base::Par<'_>) {}
+/// let par = colmat_base::Par::Seq;
 /// phase(par);
 /// phase(par);
 /// ```
@@ -57,15 +57,15 @@ use core::num::NonZeroUsize;
 /// Concurrent children cannot both use the parent:
 ///
 /// ```compile_fail
-/// fn phase(_: colmat_core::Par<'_>) {}
-/// let par = colmat_core::Par::Seq;
-/// colmat_core::utils::thread::join_raw(|_| phase(par), |_| phase(par), colmat_core::Par::Seq);
+/// fn phase(_: colmat_base::Par<'_>) {}
+/// let par = colmat_base::Par::Seq;
+/// colmat_base::utils::thread::join_raw(|_| phase(par), |_| phase(par), colmat_base::Par::Seq);
 /// ```
 ///
 /// A nested child cannot also take its borrowed parent:
 ///
 /// ```compile_fail,E0505
-/// use colmat_core::Par;
+/// use colmat_base::Par;
 ///
 /// fn nested_work(_child: Par<'_>, _parent: Par<'_>) {}
 ///

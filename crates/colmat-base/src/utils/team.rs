@@ -35,13 +35,13 @@ use threadteam::TeamExec;
 ///
 /// ```
 /// # #[cfg(not(miri))] { // threadteam's pool calls foreign functions Miri does not support
-/// use colmat_core::Mat;
+/// use colmat_base::Mat;
 /// let src = Mat::<f64>::from_fn(64, 64, |i, j| (i + j) as f64);
 /// let mut dst = Mat::<f64>::zeros(64, 64);
-/// colmat_core::utils::team::with_team(2, |par| {
+/// colmat_base::utils::team::with_team(2, |par| {
 ///     // every call in here runs its regions on 2 participants: the calling thread and
 ///     // 1 reserved worker
-///     colmat_core::layout::copy_across_layouts(dst.as_mut(), src.transpose(), par);
+///     colmat_base::layout::copy_across_layouts(dst.as_mut(), src.transpose(), par);
 /// });
 /// assert!(dst == src.transpose());
 /// # }
@@ -64,7 +64,7 @@ use threadteam::TeamExec;
 ///
 /// ```
 /// # #[cfg(not(miri))] { // as above
-/// use colmat_core::{Mat, Par};
+/// use colmat_base::{Mat, Par};
 /// let src = Mat::<f64>::from_fn(64, 64, |i, j| (i + j) as f64);
 /// let mut dst = Mat::<f64>::zeros(64, 64);
 ///
@@ -82,7 +82,7 @@ use threadteam::TeamExec;
 /// for _ in 0..3 {
 ///     let mut exec = team.exec(4);
 ///     exec.team(|t| {
-///         colmat_core::layout::copy_across_layouts(dst.as_mut(), src.transpose(), Par::Team(t));
+///         colmat_base::layout::copy_across_layouts(dst.as_mut(), src.transpose(), Par::Team(t));
 ///     })
 ///     .ok()
 ///     .expect("a team token for an idle team");
@@ -105,7 +105,7 @@ use threadteam::TeamExec;
 pub fn with_team<R>(width: usize, f: impl FnOnce(crate::Par<'_>) -> R) -> R {
 	// the dispatch counters are process wide: in tests, one team at a time keeps a test that reads
 	// them from seeing another test's regions
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	let _gate = team_turn();
 	let width = width.max(1);
 	if width == 1 {
@@ -127,7 +127,7 @@ pub fn with_team<R>(width: usize, f: impl FnOnce(crate::Par<'_>) -> R) -> R {
 /// Records a region narrowed to a sub-team of `width` (tests only).
 #[inline]
 pub(crate) fn note_width(width: usize) {
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	stats::hist(&stats::WIDTH, width);
 	let _ = width;
 }
@@ -135,7 +135,7 @@ pub(crate) fn note_width(width: usize) {
 /// Records a split of the team into `parts` concurrent children (tests only).
 #[inline]
 pub(crate) fn note_split(parts: usize) {
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	stats::hist(&stats::SPLIT, parts);
 	let _ = parts;
 }
@@ -145,7 +145,7 @@ pub(crate) fn note_split(parts: usize) {
 pub fn run(team: TeamExec<'_>, n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
 	let size = team.size().get();
 	let m = n.min(size);
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	stats::hist(&stats::RUN, m.max(1));
 	if m <= 1 {
 		return f(0, 1);
@@ -280,17 +280,17 @@ fn deal<P: Producer, F: Sync + for<'c> Fn(P::Item, TeamExec<'c>)>(
 /// Reentrant on one thread: the outer acquisition takes the mutex, an inner one (a `with_team`
 /// inside a `with_team`, or a test that takes the gate itself) only counts its depth, so a nested
 /// scope cannot deadlock on a non-reentrant lock.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) static TEAM_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The gate's guard: holds the mutex only at depth one on this thread.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct TeamTurn(Option<std::sync::MutexGuard<'static, ()>>);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 std::thread_local! {
 	static TEAM_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for TeamTurn {
 	fn drop(&mut self) {
 		TEAM_DEPTH.with(|d| d.set(d.get() - 1));
@@ -298,7 +298,7 @@ impl Drop for TeamTurn {
 	}
 }
 /// Takes the team turn for the current scope.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn team_turn() -> TeamTurn {
 	let nested = TEAM_DEPTH.with(|d| {
 		d.set(d.get() + 1);
@@ -316,8 +316,11 @@ pub(crate) fn team_turn() -> TeamTurn {
 ///
 /// The counters are process wide, so a test that reads them must be the only one dispatching a
 /// team while they are on: `TEAM_GATE` is what serializes that (see `with_team`).
-#[cfg(test)]
-pub(crate) mod stats {
+///
+/// Also compiled for the tests of the crates above this one (feature `test-support`); not an API.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod stats {
 	use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 	pub(super) static ON: AtomicBool = AtomicBool::new(false);
 	const W: usize = 17;
@@ -336,7 +339,7 @@ pub(crate) mod stats {
 	}
 	/// Counters since the last `take`.
 	#[derive(Debug, Clone, Default)]
-	pub(crate) struct Stats {
+	pub struct Stats {
 		/// `run` sections, index = participants
 		pub run: Vec<usize>,
 		/// splits and forks, index = parts
@@ -345,11 +348,11 @@ pub(crate) mod stats {
 		pub width: Vec<usize>,
 	}
 	/// Enables or disables counting.
-	pub(crate) fn enable(on: bool) {
+	pub fn enable(on: bool) {
 		ON.store(on, Relaxed);
 	}
 	/// Returns and resets the counters.
-	pub(crate) fn take() -> Stats {
+	pub fn take() -> Stats {
 		fn t<const N: usize>(h: &[AtomicUsize; N]) -> Vec<usize> {
 			h.iter().map(|c| c.swap(0, Relaxed)).collect()
 		}

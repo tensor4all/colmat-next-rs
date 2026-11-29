@@ -76,6 +76,10 @@ colmat   colmat-xprec    factorisations | Df64 scalar support and Df64 kernels
   `colmat-xprec` (how is an open question, meta §7a "Attaching `Df64`"). Proposed.
 - `colmat-core` re-exports `Par` and the skeletons; `colmat-xprec` uses only those re-exports
   (#2 body).
+- Since step 1 of #60 (`kernel-selection.md` §11.6), the views, `Par`, the skeletons, the cost
+  model, the workspace and the host probe are in `colmat-base`, below `colmat-core`, which keeps
+  the hooks and the kernels and re-exports `colmat-base`. The host probe moved with the cost model
+  that reads it; §11.3 places it in `colmat-kernels` later.
 
 ## 5. Boundaries proposed for the first slice
 

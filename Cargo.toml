@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/colmat-traits", "crates/colmat-core"]
+members = ["crates/colmat-traits", "crates/colmat-base", "crates/colmat-core"]
 resolver = "3"
 
 [workspace.package]

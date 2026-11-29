@@ -9,6 +9,16 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `colmat-base` (#60, step 1): a new crate holds what backends and drivers share: the views and
+  `zip!`, layout copies, `Par`/`ParShape` and the team operations, the cost model, the workspace
+  and the host probe (`host`), moved from `colmat-core` without changes to their code. The host
+  probe moved too because the cost model reads it (`HostClass::detect`). `colmat-core` keeps the
+  matrix product and its kernel hook and re-exports `colmat-base`, so `colmat_core::...` paths
+  are unchanged. `colmat-base`'s `test-support` feature (not an API) gives the tests of
+  `colmat-core` the strided test matrices and the team gate and counters they used. CI checks
+  `colmat-base`'s feature combinations, runs Miri over it, runs Kani on it, and mutates it with the
+  tests of the whole workspace.
+
 - `colmat-core` (#55): `host::info()` returns a `HostInfo`, decided once per process: the x86-64
   features (`avx2_fma`, `avx512f`), the aarch64 ones (`neon`, `fcma`, and SME for `f64` and
   `f32` through `t4a-gemm`'s `HasAppleSme`), the cache sizes `t4a-gemm` blocks for, and the
