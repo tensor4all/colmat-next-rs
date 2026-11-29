@@ -10,7 +10,7 @@ the colmat maintainers. Until then, the design references are
 [`docs/design/next-generation-dense-linear-algebra.md`](https://github.com/tensor4all/tensor4all-meta/blob/main/docs/design/next-generation-dense-linear-algebra.md),
 and nothing in this repository overrides them.
 
-No crate is published from this repository. The workspace has three crates so far:
+No crate is published from this repository. The workspace has five crates so far:
 
 - [`colmat-traits`](crates/colmat-traits): the scalar contract (arithmetic and precision, S0) and
   optional SIMD providers (S1), proposed in this trial for #2 (#6).
@@ -18,9 +18,13 @@ No crate is published from this repository. The workspace has three crates so fa
   iteration and layout copies, ported from colmat-rs without rayon (#12), and the execution layer
   (`Par`, the team operations on threadteam, the cost model, the caller-owned workspace, #20) with
   the host probe (#55). It is the crate that backends and drivers share (#60).
-- [`colmat-core`](crates/colmat-core): the matrix product and its kernel hook (#23), with the
-  generic kernels and the native ones for `f32`, `f64`, `c32` and `c64`. It re-exports
-  `colmat-base`.
+- [`colmat-primitives`](crates/colmat-primitives): the backend trait of the BLAS-like primitives
+  (`Backend<T>`, the matrix product so far), the generic backend, and the matrix-product driver
+  over any backend (#60).
+- [`colmat-kernels`](crates/colmat-kernels): the native backend of `f32`, `f64`, `c32` and `c64`
+  (`nano-gemm`, `t4a-gemm`, `t4a-private-gemm-x86`; #23, #60).
+- [`colmat-core`](crates/colmat-core): the matrix product on each scalar's default backend
+  (`DefaultBackend`, proposed in this trial), re-exporting the crates below it.
 
 ## Background
 

@@ -1,65 +1,143 @@
-//! The native kernels of `f32`, `f64`, `c32` and `c64` ([`NativeKernels`]).
-//!
-//! - A product of at most `16^3` multiply-adds runs `nano-gemm`'s unrolled kernels, which take
-//!   any strides and allocate nothing.
-//! - A larger one runs a packed kernel, one call per participant with no parallelism of its own
-//!   (a team splits the output first, [`split_product`]): `t4a-private-gemm-x86` on x86-64 with
-//!   AVX2 and FMA or AVX-512F, `t4a-gemm` everywhere else (NEON on aarch64, and SME on Apple M4
-//!   and later with the `apple-sme` feature, both selected by `t4a-gemm` at run time).
-//! - Under Miri, which cannot run their assembly and intrinsics, the generic kernels stand in.
-//!
-//! # Allocation
-//!
-//! Both packed kernels have two entries (#34), and each run method of [`Gemm`] takes one:
-//!
-//! - [`Gemm::run`] calls their `gemm_with_stack` entries, with the packing memory taken from
-//!   the caller's stack: one part per tile of the plan's team split, each as large as the
-//!   largest request among the grid's tile shapes ([`split_product_scratch`]). The largest tile
-//!   alone is not enough, since `t4a-gemm`'s request is not monotone in the shape for `f32` (at
-//!   `k = 4096`, `4 x 156` asks 5.50 MiB and `4 x 176` asks 5.25 MiB).
-//!   [`Gemm::scratch`] covers the plan's width only (#59). On x86-64,
-//!   `t4a-private-gemm-x86` asks for its L3-sized buffers whatever the shape, about twice the
-//!   L3 size per tile (`gemm_stack_bytes`).
-//! - [`Gemm::run_alloc`] calls their allocating entries, which keep the packing memory in
-//!   thread-locals: `t4a-gemm` allocates an L2-sized buffer on a thread's first call and a pack
-//!   buffer for every product above that size; `t4a-private-gemm-x86` allocates L3-sized
-//!   buffers on a thread's first call. The allocating entries of the product
-//!   ([`matmul`](super::matmul), [`matmul_with_conj`](super::matmul_with_conj)) take this one,
-//!   so a small product does not pay for sizing and allocating a stack on every call, and the
-//!   x86-64 request above never reaches a per-call allocation.
-//!
-//! Each impl names its concrete type, so a pointer is only ever handed to the kernel of the type
-//! it points to: nothing is reinterpreted (debts K1, K2 of the design record; colmat-rs chose
-//! these kernels through `IS_NATIVE_*` and `transmute_copy`, `faer/src/linalg/matmul/mod.rs` at
-//! `71337cdc`, lines 1396-1595, whose calls are ported here; MIT, faer's notice in
-//! `LICENSE-faer`).
+//! The native backend ([`NativeBackend`]) and its plan.
 
-use super::generic::{
-	generic_ns_per_mac, plan_estimate, run_generic, single_plan, split_plan,
-	split_product, split_product_scratch,
+use colmat_base::mat::{MatMut, MatRef};
+use colmat_base::{Accum, Conj, Par, ParShape, c32, c64};
+use colmat_primitives::generic::{generic_ns_per_mac, run_generic};
+use colmat_primitives::split::{
+	TilePlan, split_product, split_product_scratch,
 };
-use super::{Accum, Gemm};
-use crate::kernels::{Estimate, GemmCall, GemmPath, GemmPlan};
-use crate::mat::{MatMut, MatRef};
-use crate::{Conj, Par, ParShape, c32, c64};
-use colmat_traits::{ComplexField, NativeKernels};
+use colmat_primitives::{Backend, Estimate, GemmCall};
+use colmat_traits::ComplexField;
 use dyn_stack::{MemStack, StackReq};
+
+/// The native backend: the kernels colmat-rs uses for `f32`, `f64`, `c32` and `c64`. It
+/// implements [`Backend`] for those four types only.
+///
+/// - A product of at most `16^3` multiply-adds runs `nano-gemm`'s unrolled kernels, which take
+///   any strides and allocate nothing.
+/// - A larger one runs a packed kernel, one call per participant with no parallelism of its own
+///   (a team splits the output first, [`split_product`]): `t4a-private-gemm-x86` on x86-64 with
+///   AVX2 and FMA or AVX-512F, `t4a-gemm` everywhere else (NEON on aarch64, and SME on Apple M4
+///   and later with the `apple-sme` feature, both selected by `t4a-gemm` at run time).
+/// - Under Miri, which cannot run their assembly and intrinsics, the generic kernels stand in.
+///
+/// # Allocation
+///
+/// Both packed kernels have two entries (#34), and each run method of [`Backend`] takes one:
+///
+/// - [`Backend::gemm_run`] calls their `gemm_with_stack` entries, with the packing memory taken from
+///   the caller's stack: one part per tile of the plan's team split, each as large as the
+///   largest request among the grid's tile shapes ([`split_product_scratch`]). The largest tile
+///   alone is not enough, since `t4a-gemm`'s request is not monotone in the shape for `f32` (at
+///   `k = 4096`, `4 x 156` asks 5.50 MiB and `4 x 176` asks 5.25 MiB).
+///   [`Backend::gemm_scratch`] covers the plan's width only (#59). On x86-64,
+///   `t4a-private-gemm-x86` asks for its L3-sized buffers whatever the shape, about twice the
+///   L3 size per tile (`gemm_stack_bytes`).
+/// - [`Backend::gemm_run_alloc`] calls their allocating entries, which keep the packing memory in
+///   thread-locals: `t4a-gemm` allocates an L2-sized buffer on a thread's first call and a pack
+///   buffer for every product above that size; `t4a-private-gemm-x86` allocates L3-sized
+///   buffers on a thread's first call. The allocating entries of the product
+///   ([`matmul`](colmat_primitives::matmul::matmul),
+///   [`matmul_with_conj`](colmat_primitives::matmul::matmul_with_conj)) take this one,
+///   so a small product does not pay for sizing and allocating a stack on every call, and the
+///   x86-64 request above never reaches a per-call allocation.
+///
+/// Each impl names its concrete type, so a pointer is only ever handed to the kernel of the type
+/// it points to: nothing is reinterpreted (debts K1, K2 of the design record; colmat-rs chose
+/// these kernels through `IS_NATIVE_*` and `transmute_copy`, `faer/src/linalg/matmul/mod.rs` at
+/// `71337cdc`, lines 1396-1595, whose calls are ported here; MIT, faer's notice in
+/// `LICENSE-faer`).
+///
+/// It holds no state yet. The selection tables of #52 (§6) and the `tuning` override (§5.6)
+/// will live in it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeBackend;
+
+/// The kernel family a [`GemmPlan`] runs: the backend, not the kernel of each tile (see the
+/// [crate documentation](crate), "Plans").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GemmPath {
+	/// The generic kernels of `colmat-primitives` (under Miri).
+	Generic,
+	/// `nano-gemm`'s unrolled kernels, for a product of at most `16^3` multiply-adds.
+	NanoGemm,
+	/// `t4a-gemm`, which chooses NEON or SME (Apple M4 and later) itself.
+	T4aGemm,
+	/// `t4a-private-gemm-x86` with AVX2 and FMA.
+	X86Avx2,
+	/// `t4a-private-gemm-x86` with AVX-512F.
+	X86Avx512,
+}
+
+/// The plan of [`NativeBackend`]'s matrix product: the path, and the team split
+/// ([`TilePlan`]: the call and parallelism it was made for, the width and the tile grid).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemmPlan {
+	path: GemmPath,
+	tiles: TilePlan,
+}
+
+impl GemmPlan {
+	/// The call the plan was made for.
+	#[inline]
+	pub fn call(&self) -> GemmCall {
+		self.tiles.call()
+	}
+
+	/// The parallelism the plan was made for: a run must have a `Par` of this shape.
+	#[inline]
+	pub fn par(&self) -> ParShape {
+		self.tiles.par()
+	}
+
+	/// The kernel family.
+	#[inline]
+	pub fn path(&self) -> GemmPath {
+		self.path
+	}
+
+	/// The team split.
+	#[inline]
+	pub fn tiles(&self) -> TilePlan {
+		self.tiles
+	}
+
+	/// The team width the product runs at: 1 on one thread.
+	#[inline]
+	pub fn width(&self) -> usize {
+		self.tiles.width()
+	}
+
+	/// The rows and columns of a full tile of the team split; `(m, n)` for one tile.
+	#[inline]
+	pub fn tile(&self) -> (usize, usize) {
+		self.tiles.tile()
+	}
+
+	/// The tile rows and tile columns of the team split; `(1, 1)` for one tile.
+	#[inline]
+	pub fn grid(&self) -> (usize, usize) {
+		self.tiles.grid()
+	}
+}
 
 /// Products of at most this many multiply-adds run `nano-gemm` (colmat-rs's threshold).
 const NANO_GEMM_THRESHOLD: usize = 16 * 16 * 16;
 
 // only the team tests compare with it
 #[cfg(all(test, feature = "threadteam", not(miri)))]
-#[path = "main_path.rs"]
-pub(super) mod main_path;
+mod main_path;
+#[cfg(test)]
+mod tests;
 
 /// The packed path of this host: `t4a-private-gemm-x86` with the x86-64 kernel
-/// [`crate::host::info`] names (decided once per process, #55), `t4a-gemm` otherwise.
-pub(super) fn packed_path() -> GemmPath {
+/// [`colmat_base::host::info`] names (decided once per process, #55), `t4a-gemm` otherwise.
+pub(crate) fn packed_path() -> GemmPath {
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	{
-		use crate::host::X86Kernel;
-		match crate::host::info().x86_kernel() {
+		use colmat_base::host::X86Kernel;
+		match colmat_base::host::info().x86_kernel() {
 			X86Kernel::Avx512 => return GemmPath::X86Avx512,
 			X86Kernel::Avx2 => return GemmPath::X86Avx2,
 			X86Kernel::None => {},
@@ -97,27 +175,28 @@ fn x86_req(
 
 macro_rules! native {
 	($($ty:ty => $nano:ident, $dtype:ident, $zero:expr, $one:expr;)*) => {$(
-		impl Gemm<$ty> for NativeKernels {
-			type Plan = GemmPlan;
+		impl Backend<$ty> for NativeBackend {
+			type GemmPlan = GemmPlan;
 
 			#[inline]
-			fn plan(call: GemmCall, par: ParShape) -> GemmPlan {
+			fn gemm_plan(&self, call: GemmCall, par: ParShape) -> GemmPlan {
 				native_plan::<$ty>(call, par)
 			}
 
 			/// The packing memory of one packed call per tile of the plan's team split; empty
 			/// for the `nano-gemm` range and under Miri.
-			fn scratch(plan: &GemmPlan) -> StackReq {
+			fn gemm_scratch(&self, plan: &GemmPlan) -> StackReq {
 				native_scratch::<$ty>(plan)
 			}
 
 			#[inline]
-			fn estimate(plan: &GemmPlan) -> Estimate {
-				plan_estimate(plan)
+			fn gemm_estimate(&self, plan: &GemmPlan) -> Estimate {
+				plan.tiles.estimate()
 			}
 
 			/// The packed kernels' `*_with_stack` entries, with their memory from `stack`.
-			fn run(
+			fn gemm_run(
+				&self,
 				plan: &GemmPlan,
 				dst: MatMut<'_, $ty, usize, usize>,
 				accum: Accum,
@@ -133,8 +212,9 @@ macro_rules! native {
 			}
 
 			/// The packed kernels' allocating entries, with their memory in thread-locals
-			/// (module documentation, "Allocation").
-			fn run_alloc(
+			/// ([`NativeBackend`], "Allocation").
+			fn gemm_run_alloc(
+				&self,
 				plan: &GemmPlan,
 				dst: MatMut<'_, $ty, usize, usize>,
 				accum: Accum,
@@ -200,56 +280,60 @@ macro_rules! native {
 	)*};
 }
 
-/// [`Gemm::plan`] of a native type: the generic kernels under Miri, `nano-gemm` up to `16^3`
-/// multiply-adds, the packed path of this host ([`packed_path`]) above, split over the width
-/// the product pays for.
+/// [`Backend::gemm_plan`] of a native type: the generic kernels under Miri, `nano-gemm` up to
+/// `16^3` multiply-adds, the packed path of this host ([`packed_path`]) above, split over the
+/// width the product pays for.
 fn native_plan<T: Native>(call: GemmCall, par: ParShape) -> GemmPlan {
 	let ns = native_ns_per_mac::<T>();
 	if cfg!(miri) {
-		return split_plan(
-			call,
-			par,
-			GemmPath::Generic,
-			generic_ns_per_mac::<T>(),
-		);
+		return GemmPlan {
+			path: GemmPath::Generic,
+			tiles: TilePlan::split(call, par, generic_ns_per_mac::<T>()),
+		};
 	}
 	let macs = call.m.saturating_mul(call.n).saturating_mul(call.k);
 	if macs <= NANO_GEMM_THRESHOLD {
-		return single_plan(call, par, GemmPath::NanoGemm, ns);
+		return GemmPlan {
+			path: GemmPath::NanoGemm,
+			tiles: TilePlan::single(call, par, ns),
+		};
 	}
 	// The host probe (#55) runs once per process. Its SME and cache probes call `sysctl` on
 	// macOS, which allocates: run it here, in the plan (and so in the scratch query), so that
 	// the product that follows allocates nothing even when it is the first of the process.
 	// `t4a-gemm` reads the same cached answers. After the first call this is one atomic load.
-	let _ = crate::host::info();
-	split_plan(call, par, packed_path(), ns)
+	let _ = colmat_base::host::info();
+	GemmPlan {
+		path: packed_path(),
+		tiles: TilePlan::split(call, par, ns),
+	}
 }
 
 /// Serial nanoseconds per multiply-add of a native `T`, for the cost model.
 #[inline]
 fn native_ns_per_mac<T: Native>() -> f64 {
-	crate::utils::cost::rate::gemm_mac().of::<T>()
+	colmat_base::utils::cost::rate::gemm_mac().of::<T>()
 }
 
-/// [`Gemm::scratch`] of a native type.
+/// [`Backend::gemm_scratch`] of a native type.
 fn native_scratch<T: Native>(plan: &GemmPlan) -> StackReq {
-	let k = plan.call.k;
+	let k = plan.call().k;
 	match plan.path {
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
 		GemmPath::X86Avx2 | GemmPath::X86Avx512 => {
 			let instr = x86_instr(plan.path).unwrap();
-			split_product_scratch(plan, |r, c| {
+			split_product_scratch(&plan.tiles, |r, c| {
 				x86_req(T::DTYPE, instr, r, c, k)
 			})
 		},
-		GemmPath::T4aGemm => split_product_scratch(plan, |r, c| {
+		GemmPath::T4aGemm => split_product_scratch(&plan.tiles, |r, c| {
 			gemm::gemm_scratch::<T>(r, c, k, gemm::Parallelism::None)
 		}),
 		_ => StackReq::EMPTY,
 	}
 }
 
-/// [`Gemm::run`] (with `Some(stack)`) and [`Gemm::run_alloc`] (with `None`) of a native
+/// [`Backend::gemm_run`] (with `Some(stack)`) and [`Backend::gemm_run_alloc`] (with `None`) of a native
 /// type: as `plan` says, `nano-gemm`, the generic kernels, or one packed call per tile of the
 /// team split.
 #[allow(clippy::too_many_arguments)]
@@ -265,10 +349,13 @@ fn native_run<T: Native>(
 	par: Par<'_>,
 	stack: Option<&mut MemStack>,
 ) {
-	plan.check(&dst, &lhs, &rhs, &par);
+	plan.tiles.check(&dst, &lhs, &rhs, &par);
 	#[cfg(feature = "trace-plans")]
-	crate::trace::note(crate::trace::TracedPlan::Gemm(*plan));
-	let k = plan.call.k;
+	colmat_primitives::trace::note(
+		colmat_primitives::trace::Primitive::Gemm,
+		plan,
+	);
+	let k = plan.call().k;
 	let alpha_ref = alpha;
 	let alpha = *alpha;
 	// the allocating entries split an empty stack: no tile takes a part of it
@@ -280,7 +367,15 @@ fn native_run<T: Native>(
 	};
 	match plan.path {
 		GemmPath::Generic => run_generic(
-			plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha_ref, par,
+			&plan.tiles,
+			dst,
+			accum,
+			lhs,
+			conj_lhs,
+			rhs,
+			conj_rhs,
+			alpha_ref,
+			par,
 		),
 		GemmPath::NanoGemm => {
 			T::nano(dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha_ref)
@@ -296,7 +391,7 @@ fn native_run<T: Native>(
 				}
 			};
 			split_product(
-				plan,
+				&plan.tiles,
 				dst,
 				lhs,
 				rhs,
@@ -327,7 +422,7 @@ fn native_run<T: Native>(
 				}
 			};
 			split_product(
-				plan,
+				&plan.tiles,
 				dst,
 				lhs,
 				rhs,
@@ -550,7 +645,7 @@ fn x86_tile<T: Native>(
 }
 
 /// A native type: its `nano-gemm` call and the constants its packed kernels take.
-pub(super) trait Native: ComplexField + Copy + 'static {
+pub(crate) trait Native: ComplexField + Copy + 'static {
 	/// The factor `1` of `dst ← 1·dst + α·lhs·rhs`.
 	const ONE: Self;
 	/// The type's tag for `t4a-private-gemm-x86`.

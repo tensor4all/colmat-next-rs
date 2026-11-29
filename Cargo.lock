@@ -97,16 +97,38 @@ name = "colmat-core"
 version = "0.0.0"
 dependencies = [
  "colmat-base",
+ "colmat-kernels",
+ "colmat-primitives",
+ "colmat-traits",
+ "dyn-stack",
+ "threadteam",
+]
+
+[[package]]
+name = "colmat-kernels"
+version = "0.0.0"
+dependencies = [
+ "colmat-base",
+ "colmat-primitives",
  "colmat-traits",
  "dyn-stack",
  "equator 0.6.0",
  "nano-gemm",
- "proptest",
  "reborrow",
  "t4a-gemm",
  "t4a-gemm-common",
  "t4a-private-gemm-x86",
- "threadteam",
+]
+
+[[package]]
+name = "colmat-primitives"
+version = "0.0.0"
+dependencies = [
+ "colmat-base",
+ "colmat-traits",
+ "dyn-stack",
+ "equator 0.6.0",
+ "reborrow",
 ]
 
 [[package]]

@@ -90,7 +90,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --profile ci
       # The plan trace (`trace-plans`, #59) is off by default: its test and doc test once with it.
-      - run: cargo test -p colmat-core --profile ci --features trace-plans -- trace
+      - run: >-
+          cargo test -p colmat-primitives -p colmat-kernels --profile ci
+          --features colmat-primitives/trace-plans,colmat-kernels/trace-plans -- trace
 
   msrv:
     name: msrv
@@ -138,8 +140,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # `deny.toml` lets `threadteam` (and the rayon it wraps) into the workspace, through
-      # the `threadteam` feature of colmat-base and colmat-core only (#20). `colmat-traits` has
-      # neither at all, and `colmat-base` and `colmat-core` have neither without that feature
+      # the `threadteam` feature of colmat-base and the crates above it only (#20).
+      # `colmat-traits` has neither at all, and the others have neither without that feature
       # (design record §2, principle 3).
       - name: No thread pool below the execution layer
         run: |
@@ -155,15 +157,23 @@ jobs:
           check -p colmat-traits --all-features
           check -p colmat-base --no-default-features
           check -p colmat-base --no-default-features --features std
+          check -p colmat-primitives --no-default-features
+          check -p colmat-primitives --no-default-features --features std
+          check -p colmat-kernels --no-default-features
+          check -p colmat-kernels --no-default-features --features std
           check -p colmat-core --no-default-features
           check -p colmat-core --no-default-features --features std
       # The feature combinations the gates above do not build: no `std` (and so no team), and
       # `std` without the parallel route.
-      - name: colmat-base and colmat-core without std, and without threadteam
+      - name: The crates above colmat-traits without std, and without threadteam
         run: |
           set -euo pipefail
           cargo check -p colmat-base --no-default-features
           cargo clippy -p colmat-base --all-targets --no-default-features --features std -- -D warnings
+          cargo check -p colmat-primitives --no-default-features
+          cargo clippy -p colmat-primitives --all-targets --no-default-features --features std -- -D warnings
+          cargo check -p colmat-kernels --no-default-features
+          cargo clippy -p colmat-kernels --all-targets --no-default-features --features std -- -D warnings
           cargo check -p colmat-core --no-default-features
           cargo clippy -p colmat-core --all-targets --no-default-features --features std -- -D warnings
 

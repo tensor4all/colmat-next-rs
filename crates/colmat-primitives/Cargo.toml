@@ -1,0 +1,28 @@
+[package]
+name = "colmat-primitives"
+version = "0.0.0"
+description = "The backend trait of the BLAS-like primitives (Backend<T>), the generic backend and the matrix-product driver over any backend, for colmat-next (trial)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+colmat-traits = { path = "../colmat-traits", default-features = false }
+colmat-base = { path = "../colmat-base", default-features = false }
+dyn-stack.workspace = true
+equator.workspace = true
+reborrow.workspace = true
+
+[features]
+default = ["std", "threadteam"]
+std = ["colmat-traits/std", "colmat-base/std", "dyn-stack/std"]
+# The parallel route of `colmat-base` (#20).
+threadteam = ["std", "colmat-base/threadteam"]
+# A thread-local trace of the plans the primitives ran (`colmat_primitives::trace`, #59). Off by
+# default; without it nothing is recorded and nothing is compiled.
+trace-plans = ["std"]
+
+[lints]
+workspace = true

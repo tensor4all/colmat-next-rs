@@ -6,15 +6,14 @@
 //! scratch with this one's (`tests.rs`, "Plans"). The provenance of those files applies: ported
 //! from colmat-rs (MIT, faer's notice in `LICENSE-faer`).
 
-use super::super::generic::{
-	StackParts, gemm_generic_seq, generic_ns_per_mac, split_tiles,
-};
 use super::*;
 use crate::utils::thread::Producer;
+use colmat_primitives::generic::{gemm_generic_seq, generic_ns_per_mac};
+use colmat_primitives::split::split_tiles;
 
 /// `gemm_generic` on `main`: [`split_product`] over [`gemm_generic_seq`].
 #[allow(clippy::too_many_arguments)]
-pub(in crate::linalg::matmul) fn generic_gemm<T: ComplexField>(
+pub(super) fn generic_gemm<T: ComplexField>(
 	dst: MatMut<'_, T, usize, usize>,
 	accum: Accum,
 	lhs: MatRef<'_, T, usize, usize>,
@@ -228,7 +227,7 @@ fn split_product<T: ComplexField>(
 }
 
 /// `Gemm::gemm_scratch` of a native type on `main`.
-pub(in crate::linalg::matmul) fn native_scratch<T: Native>(
+pub(super) fn native_scratch<T: Native>(
 	m: usize,
 	n: usize,
 	k: usize,
@@ -259,7 +258,7 @@ pub(in crate::linalg::matmul) fn native_scratch<T: Native>(
 /// `Gemm::gemm` (with `Some(stack)`) and `Gemm::gemm_alloc` (with `None`) of a native
 /// type: `nano-gemm`, or one packed call per tile of the team split.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::linalg::matmul) fn native_gemm<T: Native>(
+pub(super) fn native_gemm<T: Native>(
 	dst: MatMut<'_, T, usize, usize>,
 	accum: Accum,
 	lhs: MatRef<'_, T, usize, usize>,
@@ -349,4 +348,64 @@ pub(in crate::linalg::matmul) fn native_gemm<T: Native>(
 			)
 		},
 	)
+}
+
+/// `len` consecutive parts of `bytes` bytes of a stack buffer, dealt out with the tiles of
+/// [`split_product`]: `main`'s, now private to `colmat-primitives`'s `split.rs`.
+struct StackParts<'a> {
+	buf: &'a mut [core::mem::MaybeUninit<u8>],
+	bytes: usize,
+	len: usize,
+}
+
+impl<'a> Producer for StackParts<'a> {
+	type Item = &'a mut [core::mem::MaybeUninit<u8>];
+	type IntoIter = StackPartsIter<'a>;
+
+	#[inline]
+	fn len(&self) -> usize {
+		self.len
+	}
+
+	#[inline]
+	fn split_at(self, index: usize) -> (Self, Self) {
+		equator::assert!(index <= self.len);
+		let (a, b) = self.buf.split_at_mut(index * self.bytes);
+		(
+			StackParts {
+				buf: a,
+				bytes: self.bytes,
+				len: index,
+			},
+			StackParts {
+				buf: b,
+				bytes: self.bytes,
+				len: self.len - index,
+			},
+		)
+	}
+
+	#[inline]
+	fn into_items(self) -> Self::IntoIter {
+		StackPartsIter(self)
+	}
+}
+
+/// The parts of a [`StackParts`], in order.
+struct StackPartsIter<'a>(StackParts<'a>);
+
+impl<'a> Iterator for StackPartsIter<'a> {
+	type Item = &'a mut [core::mem::MaybeUninit<u8>];
+
+	#[inline]
+	fn next(&mut self) -> Option<Self::Item> {
+		if self.0.len == 0 {
+			return None;
+		}
+		let buf = core::mem::take(&mut self.0.buf);
+		let (part, rest) = buf.split_at_mut(self.0.bytes);
+		self.0.buf = rest;
+		self.0.len -= 1;
+		Some(part)
+	}
 }

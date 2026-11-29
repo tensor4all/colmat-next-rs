@@ -1,0 +1,38 @@
+//! The native backend of colmat-next (trial): [`NativeBackend`], the kernels colmat-rs uses for
+//! `f32`, `f64`, `c32` and `c64` (`nano-gemm`, `t4a-gemm`, `t4a-private-gemm-x86`).
+//!
+//! Step 2 of the backend boundary (#60, `docs/design/kernel-selection.md` §11.3, §11.6): the
+//! kernels of #23, moved from `colmat-core` and offered as a value implementing
+//! `colmat-primitives`'s [`Backend`](colmat_primitives::Backend). The host probe stays in
+//! `colmat-base` for now, since the cost model reads it.
+//!
+//! # Plans
+//!
+//! [`GemmPlan`] records the path ([`GemmPath`]), the team width and the tile grid. It does not
+//! record the kernel of each tile. `t4a-gemm` chooses between NEON and SME on Apple M4 and later,
+//! and `t4a-private-gemm-x86` among its tile shapes, by their own gates on each call; the plan
+//! names the backend only, and does not copy those gates. Whether those crates should take a
+//! chosen kernel instead is an open question of #52 (§10).
+//!
+//! # Provenance
+//!
+//! The kernel calls are ported from colmat-rs at `71337cdc` (`faer/src/linalg/matmul/mod.rs`), a
+//! fork of faer (<https://codeberg.org/sarah-quinones/faer>). faer is Copyright (c) 2026 sarah
+//! quiñones el kazdadi; the modifications in colmat-rs are Copyright (c) tensor4all
+//! contributors; both are distributed under the MIT licence, whose text is in this crate's
+//! `LICENSE-faer` (see also `NOTICE`).
+#![cfg_attr(not(feature = "std"), no_std)]
+#![allow(non_snake_case)]
+#![warn(rustdoc::broken_intra_doc_links)]
+
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+// The views, the execution layer and their macros, reached as `crate::...` by the tests.
+#[allow(unused_imports)]
+use colmat_base::*;
+
+mod native;
+
+pub use native::{GemmPath, GemmPlan, NativeBackend};

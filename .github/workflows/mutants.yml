@@ -4,11 +4,12 @@ name: Mutants
 # Weekly and on demand; not a merge gate and not part of `ci-gate`.
 # - `colmat-traits`: a mutant that survives fails this run: add a test that kills it, or exclude
 #   it in `.cargo/mutants.toml` with the reason.
-# - `colmat-base` and `colmat-core`: reported, not yet required to be clean (#12): the job does
-#   not fail on surviving mutants while the view tests are being strengthened. It is sharded so
-#   that each shard fits the job timeout. Each mutant runs the tests of the whole workspace, so a
-#   mutant of `colmat-base` is still checked by the product tests of `colmat-core`, as it was
-#   before the two were split (#60 step 1).
+# - `colmat-base`, `colmat-primitives`, `colmat-kernels` and `colmat-core`: reported, not yet
+#   required to be clean (#12): the job does not fail on surviving mutants while the view tests
+#   are being strengthened. It is sharded so that each shard fits the job timeout. Each mutant
+#   runs the tests of the whole workspace, so a mutant of `colmat-base` or `colmat-primitives` is
+#   still checked by the product tests in `colmat-kernels`, as it was before the crates were
+#   split (#60, steps 1 and 2).
 # The lists of results are uploaded as artifacts.
 
 on:
@@ -53,7 +54,7 @@ jobs:
           path: mutants.out
 
   mutants-core:
-    name: cargo-mutants (colmat-base, colmat-core, shard ${{ matrix.shard }}/4)
+    name: cargo-mutants (colmat-base to colmat-core, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
@@ -74,9 +75,10 @@ jobs:
           PROPTEST_RNG_SEED: "20261120"
           PROPTEST_CASES: "1024"
         run: |
-          cargo mutants -p colmat-base -p colmat-core --test-workspace=true --profile ci --jobs 2 \
+          cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-core \
+            --test-workspace=true --profile ci --jobs 2 \
             --shard ${{ matrix.shard }}/4 \
-            || echo "::warning::colmat-base, colmat-core: surviving or timed-out mutants (see the artifact)"
+            || echo "::warning::colmat-base to colmat-core: surviving or timed-out mutants (see the artifact)"
       - name: Upload results
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
