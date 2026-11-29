@@ -24,6 +24,7 @@ t4a-private-gemm-x86 = { workspace = true, optional = true }
 
 [dev-dependencies]
 colmat-base = { path = "../colmat-base", default-features = false, features = ["test-support"] }
+colmat-primitives = { path = "../colmat-primitives", default-features = false, features = ["conformance"] }
 
 [features]
 default = ["std", "threadteam", "apple-sme"]

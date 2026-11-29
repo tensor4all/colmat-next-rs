@@ -19,3 +19,7 @@ exclude_re = [
   "in team_turn",
   "TeamTurn",
 ]
+
+# Not product code: the conformance suite of `colmat-primitives` (feature `conformance`, #60 step
+# 3) is tests a backend runs; a mutant there weakens a check, not a result.
+exclude_globs = ["crates/colmat-primitives/src/conformance.rs"]

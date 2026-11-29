@@ -22,6 +22,9 @@
 //! - the call runs on the participants of `par` only, and starts no thread of its own;
 //! - the same plan, views and team width give the same bits on every call (#53).
 //!
+//! The conformance suite (`conformance`, feature `conformance`) checks this contract on a
+//! backend, except running on the participants only and allocating nothing beyond the scratch.
+//!
 //! The driver ([`crate::matmul`]) handles the empty, vector and rank-one cases before it calls
 //! the backend, so a backend that supplies only a packed product still gets the skinny and
 //! strided paths (design document §7a, "Candidate boundary").
@@ -95,8 +98,15 @@ impl Estimate {
 /// So far the matrix product only (P1): `dst ← α·op(lhs)·op(rhs)` or
 /// `dst ← dst + α·op(lhs)·op(rhs)`.
 pub trait Backend<T: ComplexField>: Send + Sync {
-	/// The backend's choice for one matrix product.
-	type GemmPlan: Copy + core::fmt::Debug + Send + Sync + 'static;
+	/// The backend's choice for one matrix product. `Eq`, so that the conformance suite can
+	/// check that a plan is a function of its inputs (#60 step 3).
+	type GemmPlan: Copy
+		+ PartialEq
+		+ Eq
+		+ core::fmt::Debug
+		+ Send
+		+ Sync
+		+ 'static;
 
 	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
 	fn gemm_plan(&self, call: GemmCall, par: ParShape) -> Self::GemmPlan;

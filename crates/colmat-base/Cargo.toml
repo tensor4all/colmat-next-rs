@@ -36,8 +36,8 @@ std = [
 apple-sme = ["std", "t4a-gemm-common/apple-sme"]
 # The parallel route: `Par::Team` runs its regions on a threadteam team (#20).
 threadteam = ["std", "dep:threadteam"]
-# The strided test matrices of `test_support`, for the tests of the crates above this one. Not
-# an API.
+# The strided test matrices of `test_support`, for the tests of the crates above this one and
+# `colmat-primitives`'s conformance suite. Not an API.
 test-support = []
 
 [lints]

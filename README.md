@@ -19,8 +19,8 @@ No crate is published from this repository. The workspace has five crates so far
   (`Par`, the team operations on threadteam, the cost model, the caller-owned workspace, #20) with
   the host probe (#55). It is the crate that backends and drivers share (#60).
 - [`colmat-primitives`](crates/colmat-primitives): the backend trait of the BLAS-like primitives
-  (`Backend<T>`, the matrix product so far), the generic backend, and the matrix-product driver
-  over any backend (#60).
+  (`Backend<T>`, the matrix product so far), the generic backend, the matrix-product driver
+  over any backend, and the conformance suite a backend runs in its tests (#60).
 - [`colmat-kernels`](crates/colmat-kernels): the native backend of `f32`, `f64`, `c32` and `c64`
   (`nano-gemm`, `t4a-gemm`, `t4a-private-gemm-x86`; #23, #60).
 - [`colmat-core`](crates/colmat-core): the matrix product on each scalar's default backend

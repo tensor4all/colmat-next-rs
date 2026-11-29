@@ -15,6 +15,9 @@ dyn-stack.workspace = true
 equator.workspace = true
 reborrow.workspace = true
 
+[dev-dependencies]
+colmat-primitives = { path = ".", default-features = false, features = ["conformance"] }
+
 [features]
 default = ["std", "threadteam"]
 std = ["colmat-traits/std", "colmat-base/std", "dyn-stack/std"]
@@ -23,6 +26,9 @@ threadteam = ["std", "colmat-base/threadteam"]
 # A thread-local trace of the plans the primitives ran (`colmat_primitives::trace`, #59). Off by
 # default; without it nothing is recorded and nothing is compiled.
 trace-plans = ["std"]
+# The conformance suite of `Backend` (`colmat_primitives::conformance`, #60 step 3), for the tests
+# of a backend. Its team checks are compiled with `threadteam` only.
+conformance = ["std", "colmat-base/test-support"]
 
 [lints]
 workspace = true
