@@ -18,7 +18,7 @@ impl<T, Dim: Shape> Diag<T, Dim> {
 	/// # Examples
 	///
 	/// ```
-	/// use colmat_core::Col;
+	/// use colmat_base::Col;
 	/// let diagonal = Col::from_fn(3, |i| i as f64).into_diagonal();
 	/// let capacity = diagonal.capacity();
 	/// assert!(capacity >= 3);

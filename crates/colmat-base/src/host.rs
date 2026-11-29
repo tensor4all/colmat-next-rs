@@ -1,9 +1,9 @@
 //! What this host can do, decided once per process and read by the kernels and the cost model
 //! (#55).
 //!
-//! Before this module, the kernel entry (`linalg::matmul::native`) and the cost model
-//! ([`HostClass::detect`]) each ran their own feature ladder. Nothing made them agree, and a
-//! caller could not ask what the library had decided. Now both read [`info`], which a benchmark
+//! Before this module, the kernel entry (`colmat-core`'s `linalg::matmul::native`) and the cost
+//! model ([`HostClass::detect`]) each ran their own feature ladder. Nothing made them agree, and
+//! a caller could not ask what the library had decided. Now both read [`info`], which a benchmark
 //! or a tuning harness can also print (`{:?}`).
 //!
 //! The SME answers come from `t4a-gemm`'s own probe (`HasAppleSme`), and the cache sizes from
@@ -12,9 +12,9 @@
 //! expose them: its sizes are not recorded here.
 //!
 //! ```
-//! let host = colmat_core::host::info();
+//! let host = colmat_base::host::info();
 //! println!("{host:?}");
-//! assert_eq!(host.class, colmat_core::utils::cost::HostClass::detect());
+//! assert_eq!(host.class, colmat_base::utils::cost::HostClass::detect());
 //! ```
 
 use crate::utils::cost::HostClass;

@@ -13,7 +13,7 @@ impl<T, Cols: Shape> Row<T, Cols> {
 	/// # Examples
 	///
 	/// ```
-	/// use colmat_core::Row;
+	/// use colmat_base::Row;
 	/// let mut vector = Row::<f64>::zeros(3);
 	/// vector.reserve(17);
 	/// let capacity = vector.capacity();

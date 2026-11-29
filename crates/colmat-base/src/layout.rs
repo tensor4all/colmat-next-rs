@@ -117,7 +117,7 @@ pub(crate) fn copy_tasks(lines: usize, degree: usize) -> (usize, usize) {
 /// least one tile; it is not gated by the cost model (as in colmat-rs).
 ///
 /// ```
-/// use colmat_core::{Mat, Par, layout::copy_across_layouts};
+/// use colmat_base::{Mat, Par, layout::copy_across_layouts};
 /// let src = Mat::<f64>::from_fn(40, 30, |i, j| (100 * i + j) as f64);
 /// let mut dst = Mat::<f64>::zeros(30, 40);
 /// // `dst.transpose_mut()` is row-major, `src` column-major

@@ -5,11 +5,13 @@
 //! value, so a test can check that an operation wrote nowhere else.
 
 use crate::internal_prelude::*;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// The strides of the 16 layouts the exhaustive tests visit: column-major
 /// and row-major, with unit or doubled inner stride, each axis forward or
 /// reversed. For every one, distinct `(i, j)` map to distinct offsets.
-pub(crate) fn layouts(m: usize, n: usize) -> Vec<(isize, isize)> {
+pub fn layouts(m: usize, n: usize) -> Vec<(isize, isize)> {
 	let mut out = Vec::new();
 	for inner in [1isize, 2] {
 		for s1 in [1isize, -1] {
@@ -23,11 +25,11 @@ pub(crate) fn layouts(m: usize, n: usize) -> Vec<(isize, isize)> {
 }
 
 /// An `m x n` view over an owned buffer, with strides `(rs, cs)`.
-pub(crate) struct Strided<T> {
+pub struct Strided<T> {
 	buf: Vec<T>,
 	base: usize,
-	pub(crate) m: usize,
-	pub(crate) n: usize,
+	pub m: usize,
+	pub n: usize,
 	rs: isize,
 	cs: isize,
 	pad: T,
@@ -36,7 +38,7 @@ pub(crate) struct Strided<T> {
 impl<T: Copy + PartialEq + core::fmt::Debug> Strided<T> {
 	/// A buffer just large enough for the view, every slot `pad` except the
 	/// view's elements, which are `fill(i, j)`.
-	pub(crate) fn new(
+	pub fn new(
 		m: usize,
 		n: usize,
 		(rs, cs): (isize, isize),
@@ -70,11 +72,11 @@ impl<T: Copy + PartialEq + core::fmt::Debug> Strided<T> {
 	}
 
 	/// The element `(i, j)`, read from the buffer, not through a view.
-	pub(crate) fn get(&self, i: usize, j: usize) -> T {
+	pub fn get(&self, i: usize, j: usize) -> T {
 		self.buf[self.offset(i, j)]
 	}
 
-	pub(crate) fn view(&self) -> MatRef<'_, T> {
+	pub fn view(&self) -> MatRef<'_, T> {
 		// SAFETY: the buffer holds every offset `base + i * rs + j * cs` for
 		// `i < m`, `j < n` (`new` sized it from their extremes), its pointer
 		// is non-null, and the view borrows `self` for its lifetime.
@@ -89,7 +91,7 @@ impl<T: Copy + PartialEq + core::fmt::Debug> Strided<T> {
 		}
 	}
 
-	pub(crate) fn view_mut(&mut self) -> MatMut<'_, T> {
+	pub fn view_mut(&mut self) -> MatMut<'_, T> {
 		// SAFETY: as in `view`; in addition, distinct `(i, j)` map to
 		// distinct offsets (every stride pair of `layouts`, and every
 		// padded pair the tests use, has this property), and the view
@@ -107,7 +109,7 @@ impl<T: Copy + PartialEq + core::fmt::Debug> Strided<T> {
 
 	/// Panics if a slot outside the view no longer holds the padding value.
 	#[track_caller]
-	pub(crate) fn assert_padding_untouched(&self, context: &str) {
+	pub fn assert_padding_untouched(&self, context: &str) {
 		let mut inside = vec![false; self.buf.len()];
 		for j in 0..self.n {
 			for i in 0..self.m {

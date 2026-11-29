@@ -17,11 +17,11 @@
 //! * the call allocates nothing on the heap and keeps no thread-local buffer.
 //!
 //! ```
-//! use colmat_core::workspace::{MemBuffer, MemStack, temp_mat_scratch, temp_mat_zeroed};
+//! use colmat_base::workspace::{MemBuffer, MemStack, temp_mat_scratch, temp_mat_zeroed};
 //! let mut buf = MemBuffer::new(temp_mat_scratch::<f64>(4, 3));
 //! let stack = MemStack::new(&mut buf);
 //! let (mut tmp, _rest) = temp_mat_zeroed::<f64, _, _>(4, 3, stack);
-//! use colmat_core::mat::AsMatMut;
+//! use colmat_base::mat::AsMatMut;
 //! let mut tmp = tmp.as_mat_mut();
 //! tmp[(3, 2)] = 1.0;
 //! assert_eq!(tmp[(0, 0)], 0.0);

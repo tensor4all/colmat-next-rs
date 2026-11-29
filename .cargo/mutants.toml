@@ -12,4 +12,10 @@ exclude_re = [
   "replace < with <= in split_pair_range",
   # NoSimd abs_max: when |re| == |im| either choice is the same value.
   "replace > with >= in <impl SimdField<T> for NoSimd>::abs_max",
+  # Not product code: the team gate and the dispatch counters of `utils/team.rs` exist for tests
+  # only. They were `cfg(test)`, which cargo-mutants skips; since #60 step 1 they are also
+  # compiled under `colmat-base`'s `test-support` feature for the tests of `colmat-core`.
+  "stats::",
+  "in team_turn",
+  "TeamTurn",
 ]
