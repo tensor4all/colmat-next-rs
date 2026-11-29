@@ -29,7 +29,9 @@ All notable changes are recorded here. The format follows
   `NativeBackend` for `f32`, `f64`, `c32` and `c64`, whose `GemmPlan` records the path
   (`GemmPath`), the width and the tile grid. A plan's width is the one the product took at run
   time before, now computed from the `ParShape`, so every product runs on the same kernel, width
-  and tiles, bit for bit (a test-only copy of the previous path checks this). The scratch of a
+  and tiles, bit for bit (a test-only copy of the previous path checks this: a few shapes at
+  widths 1, 2 and 4 on every pull request, every shape at widths 1 to 8 nightly as
+  `heavy_planned_product_is_mains_*`). The scratch of a
   team product covers the plan's width only, so `matmul_scratch` can only shrink. `gemm_run`
   panics, before writing, when `par` is not of the plan's `ParShape` or the views are not of its
   call. The plan names the backend, not the kernel of each tile, which `t4a-gemm` and

@@ -1003,7 +1003,7 @@ fn depth_split_rule() {
 // ---------------------------------------------------------------------------------------------
 // Plans (#59)
 
-/// The shapes of the plan tests for `T`: the team shapes, both sides of `nano-gemm`'s range
+/// The shapes of the full plan test for `T`: the team shapes, both sides of `nano-gemm`'s range
 /// (`16^3` multiply-adds), and small, thin and odd shapes on either path.
 #[cfg(all(feature = "threadteam", not(miri)))]
 fn plan_shapes<T: TestScalar>() -> Vec<(usize, usize, usize)> {
@@ -1027,18 +1027,27 @@ fn plan_shapes<T: TestScalar>() -> Vec<(usize, usize, usize)> {
 /// native provider and for the generic one. The plan's width is the width `main` decided at run
 /// time from the `Par`, and its scratch is never larger than `main`'s, which covered every
 /// width.
+///
+/// The full sweep (`heavy_planned_product_is_mains_*`, every plan shape at widths 1 to 8) runs
+/// nightly: on the 4-vCPU `ubuntu-latest` runner it took most of the test job's five minutes,
+/// x86-64 asking about twice its L3 size of scratch per tile. Each pull request runs a few
+/// shapes at widths 1, 2 and 4 (`planned_product_is_mains_*`).
 #[cfg(all(feature = "threadteam", not(miri)))]
-fn planned_product_is_mains<T: TestScalar>(name: &str) {
+fn planned_product_is_mains<T: TestScalar>(
+	name: &str,
+	shapes: &[(usize, usize, usize)],
+	widths: &[usize],
+) {
 	use super::main_path;
 	use crate::utils::team::with_team;
 	let mut rng = Rng(19);
 	let alpha = T::new(1.5, -0.25);
-	for (m, n, k) in plan_shapes::<T>() {
+	for &(m, n, k) in shapes {
 		let a = Mat::<T>::from_fn(m, k, |_, _| T::new(rng.next(), rng.next()));
 		let b = Mat::<T>::from_fn(k, n, |_, _| T::new(rng.next(), rng.next()));
 		let d = Mat::<T>::from_fn(m, n, |_, _| T::new(rng.next(), rng.next()));
 		let call = GemmCall::new(m, n, k);
-		for width in 1..=8 {
+		for &width in widths {
 			with_team(width, |mut par| {
 				let shape = par.shape();
 				let ctx = format!("{name} {m}x{n}x{k} width {width}");
@@ -1148,25 +1157,59 @@ fn planned_product_is_mains<T: TestScalar>(name: &str) {
 	}
 }
 
+/// The shapes of the plan test of every pull request: both sides of `nano-gemm`'s range, a
+/// packed product that a team splits both ways, and a thin one.
+#[cfg(all(feature = "threadteam", not(miri)))]
+const PR_PLAN_SHAPES: [(usize, usize, usize); 4] =
+	[(16, 16, 16), (17, 16, 16), (256, 256, 256), (257, 3, 513)];
+
 #[cfg(all(feature = "threadteam", not(miri)))]
 #[test]
 fn planned_product_is_mains_f64() {
-	planned_product_is_mains::<f64>("f64");
+	planned_product_is_mains::<f64>("f64", &PR_PLAN_SHAPES, &[1, 2, 4]);
 }
 #[cfg(all(feature = "threadteam", not(miri)))]
 #[test]
 fn planned_product_is_mains_f32() {
-	planned_product_is_mains::<f32>("f32");
+	planned_product_is_mains::<f32>("f32", &PR_PLAN_SHAPES, &[1, 2, 4]);
 }
 #[cfg(all(feature = "threadteam", not(miri)))]
 #[test]
 fn planned_product_is_mains_c64() {
-	planned_product_is_mains::<c64>("c64");
+	planned_product_is_mains::<c64>("c64", &PR_PLAN_SHAPES, &[1, 2, 4]);
 }
 #[cfg(all(feature = "threadteam", not(miri)))]
 #[test]
 fn planned_product_is_mains_c32() {
-	planned_product_is_mains::<c32>("c32");
+	planned_product_is_mains::<c32>("c32", &PR_PLAN_SHAPES, &[1, 2, 4]);
+}
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+#[ignore = "heavy: every plan shape at widths 1 to 8, about five minutes on CI"]
+fn heavy_planned_product_is_mains_f64() {
+	let widths: Vec<usize> = (1..=8).collect();
+	planned_product_is_mains::<f64>("f64", &plan_shapes::<f64>(), &widths);
+}
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+#[ignore = "heavy: every plan shape at widths 1 to 8, about five minutes on CI"]
+fn heavy_planned_product_is_mains_f32() {
+	let widths: Vec<usize> = (1..=8).collect();
+	planned_product_is_mains::<f32>("f32", &plan_shapes::<f32>(), &widths);
+}
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+#[ignore = "heavy: every plan shape at widths 1 to 8, about five minutes on CI"]
+fn heavy_planned_product_is_mains_c64() {
+	let widths: Vec<usize> = (1..=8).collect();
+	planned_product_is_mains::<c64>("c64", &plan_shapes::<c64>(), &widths);
+}
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+#[ignore = "heavy: every plan shape at widths 1 to 8, about five minutes on CI"]
+fn heavy_planned_product_is_mains_c32() {
+	let widths: Vec<usize> = (1..=8).collect();
+	planned_product_is_mains::<c32>("c32", &plan_shapes::<c32>(), &widths);
 }
 
 /// A plan is a pure function of the call and the `ParShape`: two plans of the same inputs are
