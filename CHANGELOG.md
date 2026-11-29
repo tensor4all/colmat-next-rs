@@ -43,6 +43,19 @@ All notable changes are recorded here. The format follows
   `T: DefaultBackend` instead of `T: KernelField`. It re-exports `colmat-base`, the backend
   items of `colmat-primitives` and `colmat-kernels`'s backend. The matrix-product tests moved
   to `colmat-kernels`.
+- `colmat-primitives` (#60, step 3): the conformance suite of `Backend<T>` (feature
+  `conformance`, proposed in this trial), which a backend runs in its own tests through
+  `gemm_conformance_tests!`. It checks the result against a reference summed in `f64` within the
+  error bound, on 16 layouts of each operand, both accumulations and every conjugation, through
+  `gemm_run` with exactly the plan's scratch, `gemm_run_alloc` and the driver; run-to-run
+  reproducibility at `Par::Seq` and teams of 2 to 8; the bound across widths; that a plan is a
+  function of its call and `ParShape`; and that `gemm_run` panics before writing on another
+  call, another `ParShape` or an empty stack. Running on the given members only and allocating
+  nothing beyond the scratch are not checked. A scalar takes part through
+  `conformance::Scalar`, implemented for `f32`, `f64`, `c32` and `c64`. `GemmPlan` must now be
+  `Eq`. The suite runs on `GenericBackend` (`colmat-primitives`'s `tests/conformance.rs`) and on
+  `NativeBackend` (`colmat-kernels`); the matrix-product tests of `colmat-kernels` that it
+  replaces are removed, and those particular to the native backend or the driver stay.
 
 - `colmat-core` (#55): `host::info()` returns a `HostInfo`, decided once per process: the x86-64
   features (`avx2_fma`, `avx512f`), the aarch64 ones (`neon`, `fcma`, and SME for `f64` and

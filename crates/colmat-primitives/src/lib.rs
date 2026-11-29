@@ -13,7 +13,8 @@
 //! - [`generic`]: [`GenericBackend`] and the generic kernels;
 //! - [`split`]: the team split of a product, which a backend may use for its plan;
 //! - [`matmul`]: the driver;
-//! - `trace` (feature `trace-plans`): the plans that ran.
+//! - `trace` (feature `trace-plans`): the plans that ran;
+//! - `conformance` (feature `conformance`): the conformance suite a backend runs in its tests.
 //!
 //! # Provenance
 //!
@@ -36,6 +37,8 @@ extern crate std;
 use colmat_base::*;
 
 pub mod backend;
+#[cfg(feature = "conformance")]
+pub mod conformance;
 pub mod generic;
 pub mod matmul;
 pub mod split;

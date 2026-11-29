@@ -84,6 +84,8 @@ colmat   colmat-xprec    factorisations | Df64 scalar support and Df64 kernels
   `GenericBackend` and the drivers over any backend, `colmat-kernels` holds `NativeBackend`, and
   `colmat-core` keeps the entries on each scalar's default backend (`DefaultBackend`, proposed in
   this trial) and re-exports the crates below it.
+- Since step 3 of #60, `colmat-primitives` also holds the conformance suite of the backend
+  contract (feature `conformance`), run on both backends here and meant for third parties' CI.
 
 ## 5. Boundaries proposed for the first slice
 
