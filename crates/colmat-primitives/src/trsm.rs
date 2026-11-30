@@ -518,8 +518,14 @@ fn node_scratch_imp<T: ComplexField, B: Backend<T>>(
 }
 
 /// The bytes of one part of the flat split: enough for a chunk of either size the split makes
-/// (`k / jobs`, rounded up or down), on any part of a region of `width` that `for_each_with_par`
-/// may hand it (`Seq`, or a team of 1 to `width`), aligned by the part itself.
+/// (`k / jobs`, rounded up or down), on either width of the parts `for_each_with_par` cuts the
+/// region of `width` into, aligned by the part itself.
+///
+/// `for_each_with_par` runs the chunks on `min(jobs, width)` parts of the region, forked evenly
+/// (`team::for_each_child`; threadteam's `Plan::Even`), so each part is `width / parts` members
+/// wide, or one more. Sizing a part for every width up to `width` instead multiplied, at every
+/// level of a nested split, the product scratch of a backend that asks a fixed amount per tile:
+/// tens of gigabytes for `64 x 2000` on a team of 8 on x86-64 (#72).
 #[cfg(feature = "threadteam")]
 #[allow(clippy::too_many_arguments)]
 fn part_scratch<T: ComplexField, B: Backend<T>>(
@@ -537,13 +543,15 @@ fn part_scratch<T: ComplexField, B: Backend<T>>(
 		unreachable!("a flat split runs on a team")
 	};
 	let sizes = [k / jobs, k.div_ceil(jobs)];
+	let parts = jobs.min(width);
+	let widths = [width / parts, width.div_ceil(parts)];
 	let mut bytes = 0usize;
 	for chunk in sizes {
 		bytes = bytes.max(
 			node_scratch::<T, B>(sizer, n, chunk, ParShape::Seq, rs, cs, memo)
 				.unaligned_bytes_required(),
 		);
-		for w in 1..=width {
+		for w in widths {
 			let shape =
 				ParShape::Team(core::num::NonZeroUsize::new(w).unwrap(), costs);
 			bytes = bytes.max(
