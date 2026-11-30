@@ -9,7 +9,8 @@ use colmat_primitives::generic::{generic_ns_per_mac, run_generic};
 use colmat_primitives::split::{
 	TilePlan, split_product, split_product_scratch,
 };
-use colmat_primitives::{Backend, Estimate, GemmCall, GemmtCall};
+use colmat_primitives::trsm::{SolvePlan, run_solve, solve_scratch};
+use colmat_primitives::{Backend, Estimate, GemmCall, GemmtCall, TrsmCall};
 use colmat_traits::ComplexField;
 use dyn_stack::{MemStack, StackReq};
 
@@ -23,6 +24,10 @@ use dyn_stack::{MemStack, StackReq};
 ///   AVX2 and FMA or AVX-512F, `t4a-gemm` everywhere else (NEON on aarch64, and SME on Apple M4
 ///   and later with the `apple-sme` feature, both selected by `t4a-gemm` at run time).
 /// - Under Miri, which cannot run their assembly and intrinsics, the generic kernels stand in.
+/// - The triangular solve ([`Backend::trsm_run`]) runs the recursion of
+///   [`colmat_primitives::trsm`] over these products, and its plans stage a right-hand side whose
+///   column stride crowds one L1 set (`kernel-selection.md` §12 row 16). There is no native
+///   solve kernel: colmat-rs has none either.
 ///
 /// # Allocation
 ///
@@ -344,6 +349,40 @@ macro_rules! native {
 				par: Par<'_>,
 			) {
 				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, None)
+			}
+
+			type TrsmPlan = SolvePlan;
+
+			/// The recursion of `colmat_primitives::trsm` over this backend's product, staging
+			/// a right-hand side whose column stride aliases L1 sets (§12 row 16).
+			#[inline]
+			fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> SolvePlan {
+				SolvePlan::new::<$ty>(call, par, native_ns_per_mac::<$ty>(), true)
+			}
+
+			/// The products of the recursion and its staging buffers.
+			fn trsm_scratch(&self, plan: &SolvePlan) -> StackReq {
+				solve_scratch::<$ty, _>(self, plan)
+			}
+
+			#[inline]
+			fn trsm_estimate(&self, plan: &SolvePlan) -> Estimate {
+				plan.estimate()
+			}
+
+			fn trsm_run(
+				&self,
+				plan: &SolvePlan,
+				tri: MatRef<'_, $ty, usize, usize>,
+				conj_tri: Conj,
+				rhs: MatMut<'_, $ty, usize, usize>,
+				par: Par<'_>,
+				stack: &mut MemStack,
+			) {
+				plan.check(&tri, &rhs, &par);
+				#[cfg(feature = "trace-plans")]
+				colmat_primitives::trace::note(colmat_primitives::trace::Primitive::Trsm, plan);
+				run_solve(self, plan, tri, conj_tri, rhs, par, stack)
 			}
 		}
 

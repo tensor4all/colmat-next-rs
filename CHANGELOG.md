@@ -10,6 +10,23 @@ All notable changes are recorded here. The format follows
 ### Added
 
 - `colmat-primitives`, `colmat-kernels`, `colmat-core` (#66; #54 stage 1, #60 step 4): the
+  triangular solve (`trsm`), with which Cholesky solves its panels: `B ← op(A)⁻¹·B` in place,
+  from the left, with `A` lower or upper triangular and its diagonal read or taken as ones.
+  `Backend<T>` gains `trsm_plan(TrsmCall, ParShape)`, `trsm_scratch`, `trsm_estimate`,
+  `trsm_run` and `trsm_run_alloc` on a lower triangle; `TrsmCall` holds the strides of `B`, so
+  that a plan may choose by them. The driver
+  (`colmat_primitives::trsm::{trsm, trsm_with_conj, trsm_with_scratch, trsm_scratch}`, with a
+  `Triangular` of `Lower`, `UnitLower`, `Upper` or `UnitUpper`, and the same entries in
+  `colmat_core::linalg::trsm` on the default backend) reaches an upper triangle by reversing
+  the rows and columns of `A` and the rows of `B`. `trsm::{SolvePlan, run_solve}` port
+  colmat-rs's recursion (`solve_*lower_triangular_in_place_imp` and its base cases) over any
+  backend's product, with its flat split and halving of many right-hand sides, and the parts
+  that run side by side each taking their own part of the stack. `GenericBackend` runs it as
+  it is; `NativeBackend`'s plans also stage a right-hand side whose column stride crowds one
+  L1 set into a buffer of the plan's scratch (§12 row 16), where colmat-rs used a per-thread
+  buffer. The conformance suite checks it (`trsm_*`) by its componentwise residual, with NaN
+  wherever the solve must not read.
+- `colmat-primitives`, `colmat-kernels`, `colmat-core` (#66; #54 stage 1, #60 step 4): the
   triangular-output product (`gemmt`), the `herk`/`syrk` update of Cholesky's trailing matrix:
   `dst ← [dst +] α·op(lhs)·op(rhs)` on a triangle of a square `dst` only, with the diagonal or
   without it. `Backend<T>` gains `gemmt_plan(GemmtCall, ParShape)`, `gemmt_scratch`,

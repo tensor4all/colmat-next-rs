@@ -19,6 +19,10 @@
 //! area a team cuts it into; elsewhere, the recursion of `colmat-primitives` over this backend's
 //! product.
 //!
+//! The triangular solve (#66) has no plan of its own here: it is `colmat-primitives`'s
+//! [`SolvePlan`](colmat_primitives::trsm::SolvePlan), made to stage a right-hand side whose
+//! column stride crowds one L1 set (`kernel-selection.md` §12 row 16).
+//!
 //! # Provenance
 //!
 //! The kernel calls are ported from colmat-rs at `71337cdc` (`faer/src/linalg/matmul/mod.rs`;

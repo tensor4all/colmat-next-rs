@@ -2,3 +2,4 @@
 
 pub mod gemmt;
 pub mod matmul;
+pub mod trsm;

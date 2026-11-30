@@ -11,9 +11,10 @@
 //! - `colmat-kernels` ([`NativeBackend`] and its plan): the native backend of `f32`, `f64`, `c32`
 //!   and `c64`.
 //!
-//! [`linalg::matmul`] and [`linalg::gemmt`] hold the entries on the default backend;
-//! `colmat-primitives`'s [`matmul`](colmat_primitives::matmul) and
-//! [`gemmt`](colmat_primitives::gemmt) hold the same entries for a backend the caller passes.
+//! [`linalg::matmul`], [`linalg::gemmt`] and [`linalg::trsm`] hold the entries on the default
+//! backend; `colmat-primitives`'s [`matmul`](colmat_primitives::matmul),
+//! [`gemmt`](colmat_primitives::gemmt) and [`trsm`](colmat_primitives::trsm) hold the same
+//! entries for a backend the caller passes.
 //! How the facade picks the default backend of a scalar is an open question of #60;
 //! [`DefaultBackend`] is the answer proposed in this trial.
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -27,8 +28,8 @@ pub use colmat_base::*;
 pub use colmat_primitives::trace;
 #[doc(no_inline)]
 pub use colmat_primitives::{
-	Backend, Estimate, GemmCall, GemmtCall, GenericBackend, backend, generic,
-	split,
+	Backend, Estimate, GemmCall, GemmtCall, GenericBackend, TrsmCall, backend,
+	generic, split,
 };
 
 #[doc(no_inline)]
