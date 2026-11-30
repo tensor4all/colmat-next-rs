@@ -12,6 +12,10 @@ exclude_re = [
   "replace < with <= in split_pair_range",
   # NoSimd abs_max: when |re| == |im| either choice is the same value.
   "replace > with >= in <impl SimdField<T> for NoSimd>::abs_max",
+  # Not compiled where this runs: `neon_pairs` (#26, #32) exists on aarch64 with NEON only, so on
+  # the x86-64 runner none of its mutants changes the build (#68). Its replacement by `false`
+  # is equivalent on aarch64 too: the fallback path agrees with the NEON path on the lane order.
+  "neon_pairs",
   # Not product code: the team gate and the dispatch counters of `utils/team.rs` exist for tests
   # only. They were `cfg(test)`, which cargo-mutants skips; since #60 step 1 they are also
   # compiled under `colmat-base`'s `test-support` feature for the tests of `colmat-core`.
