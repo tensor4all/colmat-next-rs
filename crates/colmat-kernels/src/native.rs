@@ -2,11 +2,14 @@
 
 use colmat_base::mat::{MatMut, MatRef};
 use colmat_base::{Accum, Conj, Par, ParShape, c32, c64};
+use colmat_primitives::gemmt::{
+	RecursivePlan, recursive_scratch, run_recursive,
+};
 use colmat_primitives::generic::{generic_ns_per_mac, run_generic};
 use colmat_primitives::split::{
 	TilePlan, split_product, split_product_scratch,
 };
-use colmat_primitives::{Backend, Estimate, GemmCall};
+use colmat_primitives::{Backend, Estimate, GemmCall, GemmtCall};
 use colmat_traits::ComplexField;
 use dyn_stack::{MemStack, StackReq};
 
@@ -122,6 +125,70 @@ impl GemmPlan {
 	}
 }
 
+/// The kernel family a [`GemmtPlan`] runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GemmtPath {
+	/// The recursion of `colmat-primitives` (`gemmt::run_recursive`) over this backend's
+	/// product: every host but x86-64 with AVX2 and FMA or AVX-512F, and under Miri.
+	Recursive,
+	/// `t4a-private-gemm-x86` into the triangle (`DstKind::Lower`), with AVX2 and FMA.
+	X86Avx2,
+	/// `t4a-private-gemm-x86` into the triangle, with AVX-512F.
+	X86Avx512,
+}
+
+/// The plan of [`NativeBackend`]'s triangular-output product: the path, the recursion's plan
+/// (the call, the parallelism and the serial time; its width for the recursion), and, for the
+/// x86-64 kernel, the number of column ranges of equal area the triangle is cut into on a team
+/// (1 on one thread).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemmtPlan {
+	path: GemmtPath,
+	recursive: RecursivePlan,
+	parts: usize,
+}
+
+impl GemmtPlan {
+	/// The call the plan was made for.
+	#[inline]
+	pub fn call(&self) -> GemmtCall {
+		self.recursive.call()
+	}
+
+	/// The parallelism the plan was made for: a run must have a `Par` of this shape.
+	#[inline]
+	pub fn par(&self) -> ParShape {
+		self.recursive.par()
+	}
+
+	/// The kernel family.
+	#[inline]
+	pub fn path(&self) -> GemmtPath {
+		self.path
+	}
+
+	/// The team width the product runs at: 1 on one thread.
+	#[inline]
+	pub fn width(&self) -> usize {
+		self.estimate().width
+	}
+
+	/// For the x86-64 kernel, the column ranges of equal area the triangle is cut into, one
+	/// per participant; 1 on one thread and on the recursion.
+	#[inline]
+	pub fn parts(&self) -> usize {
+		self.parts
+	}
+
+	fn estimate(&self) -> Estimate {
+		match self.path {
+			GemmtPath::Recursive => self.recursive.estimate(),
+			_ => Estimate::new(self.recursive.estimate().serial, self.parts),
+		}
+	}
+}
+
 /// Products of at most this many multiply-adds run `nano-gemm` (colmat-rs's threshold).
 const NANO_GEMM_THRESHOLD: usize = 16 * 16 * 16;
 
@@ -226,6 +293,57 @@ macro_rules! native {
 				par: Par<'_>,
 			) {
 				native_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, None)
+			}
+
+			type GemmtPlan = GemmtPlan;
+
+			#[inline]
+			fn gemmt_plan(&self, call: GemmtCall, par: ParShape) -> GemmtPlan {
+				native_gemmt_plan::<$ty>(call, par)
+			}
+
+			/// The recursion's products, or the packing memory of one `t4a-private-gemm-x86`
+			/// call per part of the triangle.
+			fn gemmt_scratch(&self, plan: &GemmtPlan) -> StackReq {
+				native_gemmt_scratch::<$ty>(plan)
+			}
+
+			#[inline]
+			fn gemmt_estimate(&self, plan: &GemmtPlan) -> Estimate {
+				plan.estimate()
+			}
+
+			fn gemmt_run(
+				&self,
+				plan: &GemmtPlan,
+				dst: MatMut<'_, $ty, usize, usize>,
+				accum: Accum,
+				lhs: MatRef<'_, $ty, usize, usize>,
+				conj_lhs: Conj,
+				rhs: MatRef<'_, $ty, usize, usize>,
+				conj_rhs: Conj,
+				alpha: &$ty,
+				par: Par<'_>,
+				stack: &mut MemStack,
+			) {
+				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack))
+			}
+
+			/// The recursion's products and the x86-64 kernel with their allocating entries
+			/// (their thread-locals).
+			fn gemmt_run_alloc(
+				&self,
+				plan: &GemmtPlan,
+				dst: MatMut<'_, $ty, usize, usize>,
+				accum: Accum,
+				lhs: MatRef<'_, $ty, usize, usize>,
+				conj_lhs: Conj,
+				rhs: MatRef<'_, $ty, usize, usize>,
+				conj_rhs: Conj,
+				alpha: &$ty,
+				par: Par<'_>,
+			) {
+				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, None)
 			}
 		}
 
@@ -401,6 +519,7 @@ fn native_run<T: Native>(
 				|dst, lhs, rhs, stack| {
 					x86_tile(
 						instr,
+						false,
 						dst,
 						accum,
 						lhs,
@@ -450,6 +569,345 @@ fn native_run<T: Native>(
 			unreachable!("{:?} is not a native path on this target", plan.path)
 		},
 	}
+}
+
+/// [`Backend::gemmt_plan`] of a native type: `t4a-private-gemm-x86` into the triangle on
+/// x86-64 with AVX2 and FMA or AVX-512F (the packed path of the product, [`packed_path`]),
+/// the recursion of `colmat-primitives` over this backend's product elsewhere and under Miri.
+fn native_gemmt_plan<T: Native>(call: GemmtCall, par: ParShape) -> GemmtPlan {
+	let recursive =
+		RecursivePlan::new::<T>(call, par, native_ns_per_mac::<T>());
+	#[allow(unused_mut)]
+	let mut plan = GemmtPlan {
+		path: GemmtPath::Recursive,
+		recursive,
+		parts: 1,
+	};
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	if !cfg!(miri) {
+		let path = match packed_path() {
+			GemmPath::X86Avx512 => Some(GemmtPath::X86Avx512),
+			GemmPath::X86Avx2 => Some(GemmtPath::X86Avx2),
+			_ => None,
+		};
+		if let Some(path) = path {
+			let (m, n) = x86_gemmt_dims(call);
+			plan.path = path;
+			plan.parts = x86_gemmt_parts::<T>(par, m, n, call.k);
+		}
+	}
+	plan
+}
+
+/// The rows and columns the x86-64 kernel computes into: `dst` without its first row for a
+/// strict triangle, so that the kernel's lower triangle (`i >= j`) is the strict one.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+fn x86_gemmt_dims(call: GemmtCall) -> (usize, usize) {
+	let rows = if call.strict {
+		call.n.saturating_sub(1)
+	} else {
+		call.n
+	};
+	(rows, call.n)
+}
+
+/// The column ranges of equal area an `m x n` lower part of depth `k` is cut into on `par`:
+/// colmat-rs's `kernel_width` (the widest width at which two sections pay, from the shape),
+/// capped by `lower_area_parts(m, n, 8)` so that every part has a strip of its own; 1 when no
+/// width pays.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+fn x86_gemmt_parts<T: Native>(
+	par: ParShape,
+	m: usize,
+	n: usize,
+	k: usize,
+) -> usize {
+	use colmat_base::utils::cost::{pays_at, serial_time};
+	let degree = par.degree();
+	let estimate = serial_time(
+		m.saturating_mul(n).saturating_mul(k) / 2,
+		native_ns_per_mac::<T>(),
+	);
+	if degree < 2 || !pays_at(estimate, 2, par.min_dispatch_cost()) {
+		return 1;
+	}
+	let width = (2..=degree)
+		.rev()
+		.find(|&w| {
+			par.pays(estimate, 2, core::num::NonZeroUsize::new(w).unwrap())
+		})
+		.unwrap_or(1);
+	if width == 1 {
+		return 1;
+	}
+	colmat_base::utils::partition::lower_area_parts(m, n, 8).min(width)
+}
+
+/// The bytes of one part's packing memory under an x86-64 `plan` (every part fits), with the
+/// rows and columns of the lower part; 0 for an empty product.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+fn x86_gemmt_part_bytes<T: Native>(plan: &GemmtPlan) -> usize {
+	use colmat_base::utils::partition::lower_area_split;
+	let instr = x86_instr(match plan.path {
+		GemmtPath::X86Avx512 => GemmPath::X86Avx512,
+		_ => GemmPath::X86Avx2,
+	})
+	.unwrap();
+	let call = plan.call();
+	let (m, n) = x86_gemmt_dims(call);
+	if m == 0 || n == 0 || call.k == 0 {
+		return 0;
+	}
+	if plan.parts <= 1 {
+		return x86_req(T::DTYPE, instr, m, n, call.k).size_bytes();
+	}
+	(0..plan.parts)
+		.map(|i| {
+			let c0 = lower_area_split(m, n, i, plan.parts, 8);
+			let c1 = lower_area_split(m, n, i + 1, plan.parts, 8);
+			if c0 == c1 || c0 >= m {
+				0
+			} else {
+				x86_req(T::DTYPE, instr, m - c0, c1 - c0, call.k).size_bytes()
+			}
+		})
+		.max()
+		.unwrap_or(0)
+}
+
+/// [`Backend::gemmt_scratch`] of a native type.
+fn native_gemmt_scratch<T: Native>(plan: &GemmtPlan) -> StackReq
+where
+	NativeBackend: Backend<T>,
+{
+	match plan.path {
+		GemmtPath::Recursive => {
+			recursive_scratch::<T, _>(&NativeBackend, &plan.recursive)
+		},
+		#[cfg(all(target_arch = "x86_64", feature = "std"))]
+		GemmtPath::X86Avx2 | GemmtPath::X86Avx512 => StackReq::new::<u8>(
+			x86_gemmt_part_bytes::<T>(plan).saturating_mul(plan.parts),
+		),
+		#[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+		GemmtPath::X86Avx2 | GemmtPath::X86Avx512 => {
+			unreachable!("{:?} is not a native path on this target", plan.path)
+		},
+	}
+}
+
+/// [`Backend::gemmt_run`] (with `Some(stack)`) and [`Backend::gemmt_run_alloc`] (with `None`)
+/// of a native type.
+#[allow(clippy::too_many_arguments)]
+fn native_gemmt_run<T: Native>(
+	plan: &GemmtPlan,
+	dst: MatMut<'_, T, usize, usize>,
+	accum: Accum,
+	lhs: MatRef<'_, T, usize, usize>,
+	conj_lhs: Conj,
+	rhs: MatRef<'_, T, usize, usize>,
+	conj_rhs: Conj,
+	alpha: &T,
+	par: Par<'_>,
+	stack: Option<&mut MemStack>,
+) where
+	NativeBackend: Backend<T>,
+{
+	colmat_primitives::gemmt::check_call(
+		plan.call(),
+		plan.par(),
+		&dst,
+		&lhs,
+		&rhs,
+		&par,
+	);
+	#[cfg(feature = "trace-plans")]
+	colmat_primitives::trace::note(
+		colmat_primitives::trace::Primitive::Gemmt,
+		plan,
+	);
+	match plan.path {
+		GemmtPath::Recursive => run_recursive(
+			&NativeBackend,
+			&plan.recursive,
+			dst,
+			accum,
+			lhs,
+			conj_lhs,
+			rhs,
+			conj_rhs,
+			alpha,
+			par,
+			stack,
+		),
+		#[cfg(all(target_arch = "x86_64", feature = "std"))]
+		GemmtPath::X86Avx2 | GemmtPath::X86Avx512 => {
+			let call = plan.call();
+			if call.n == 0 || call.k == 0 {
+				// the driver never passes these; the recursion handles them
+				return run_recursive(
+					&NativeBackend,
+					&plan.recursive,
+					dst,
+					accum,
+					lhs,
+					conj_lhs,
+					rhs,
+					conj_rhs,
+					alpha,
+					par,
+					stack,
+				);
+			}
+			x86_gemmt_run(
+				plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par,
+				stack,
+			)
+		},
+		#[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+		GemmtPath::X86Avx2 | GemmtPath::X86Avx512 => {
+			unreachable!("{:?} is not a native path on this target", plan.path)
+		},
+	}
+}
+
+/// A pointer shared by the parts of a team section, each of which reaches a disjoint range
+/// through it.
+#[cfg(all(target_arch = "x86_64", feature = "std", feature = "threadteam"))]
+#[derive(Clone, Copy)]
+struct SharedPtr<T>(*mut T);
+
+// SAFETY: the parts of a section that share it reach disjoint elements through it (see its
+// uses), and the pointee outlives the section.
+#[cfg(all(target_arch = "x86_64", feature = "std", feature = "threadteam"))]
+unsafe impl<T> Send for SharedPtr<T> {}
+// SAFETY: as for `Send`.
+#[cfg(all(target_arch = "x86_64", feature = "std", feature = "threadteam"))]
+unsafe impl<T> Sync for SharedPtr<T> {}
+
+#[cfg(all(target_arch = "x86_64", feature = "std", feature = "threadteam"))]
+impl<T> SharedPtr<T> {
+	#[inline]
+	fn get(self) -> *mut T {
+		self.0
+	}
+}
+
+/// The x86-64 kernel into the lower triangle, as `plan` says: one call on one thread, or, on
+/// a team, one sequential call per column range of equal area, each on its trapezoid (rows
+/// `c0..m`, columns `c0..c1`), as colmat-rs does (OpenBLAS `syrk_thread`; §12 row 30). With
+/// `Some(stack)` each part takes its packing memory from its own part of `stack`.
+///
+/// Ported from colmat-rs `faer/src/linalg/matmul/triangular.rs` at `45a5be2`, the x86-64 branch
+/// of `mat_x_mat_into_lower_impl_unchecked` (lines 653-860; MIT, faer's notice in
+/// `LICENSE-faer`). Changed in this trial (#66): the width and the parts are the plan's, made
+/// from the `ParShape`; the packing memory may come from the caller's stack; the kernel's own
+/// team parallelism (`gemm_with` on a fork), which colmat-rs took only when the area split was
+/// switched off for a probe, is not ported.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[allow(clippy::too_many_arguments)]
+fn x86_gemmt_run<T: Native>(
+	plan: &GemmtPlan,
+	dst: MatMut<'_, T, usize, usize>,
+	accum: Accum,
+	lhs: MatRef<'_, T, usize, usize>,
+	conj_lhs: Conj,
+	rhs: MatRef<'_, T, usize, usize>,
+	conj_rhs: Conj,
+	alpha: &T,
+	par: Par<'_>,
+	stack: Option<&mut MemStack>,
+) {
+	let instr = x86_instr(match plan.path {
+		GemmtPath::X86Avx512 => GemmPath::X86Avx512,
+		_ => GemmPath::X86Avx2,
+	})
+	.unwrap();
+	let call = plan.call();
+	let (dst, lhs) = if call.strict {
+		let rows = call.n - 1;
+		(dst.subrows_mut(1, rows), lhs.subrows(1, rows))
+	} else {
+		(dst, lhs)
+	};
+	let m = dst.nrows();
+	if m == 0 {
+		return;
+	}
+	if plan.parts <= 1 {
+		let _ = par;
+		return x86_tile(
+			instr, true, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, stack,
+		);
+	}
+	#[cfg(feature = "threadteam")]
+	{
+		use colmat_base::utils::partition::lower_area_split;
+		let Par::Team(team) = par else {
+			unreachable!("a plan of several parts is made for a team")
+		};
+		let (n, k) = (dst.ncols(), call.k);
+		let bytes = x86_gemmt_part_bytes::<T>(plan);
+		let parts = plan.parts;
+		let buf = stack.map(|stack| {
+			let (buf, _) = stack.make_aligned_uninit::<u8>(bytes * parts, 1);
+			SharedPtr(buf.as_mut_ptr())
+		});
+		let (drs, dcs) = (dst.row_stride(), dst.col_stride());
+		let (lrs, lcs) = (lhs.row_stride(), lhs.col_stride());
+		let (rrs, rcs) = (rhs.row_stride(), rhs.col_stride());
+		let dptr = SharedPtr(dst.as_ptr_mut());
+		let lptr = SharedPtr(lhs.as_ptr() as *mut T);
+		let rptr = SharedPtr(rhs.as_ptr() as *mut T);
+		colmat_base::utils::team::run(team, parts, &|i, parts| {
+			let c0 = lower_area_split(m, n, i, parts, 8);
+			let c1 = lower_area_split(m, n, i + 1, parts, 8);
+			if c0 == c1 || c0 >= m {
+				return;
+			}
+			// SAFETY: `c0 < m` and `c0 < c1 <= n`, so the trapezoid (rows `c0..m`, columns
+			// `c0..c1` of `dst`, rows `c0..m` of `lhs`, columns `c0..c1` of `rhs`) lies inside
+			// the views, whose elements are valid at every in-bounds index with their strides.
+			// The parts are disjoint column ranges of `dst` (`lower_area_split` is
+			// nondecreasing), `dst` was borrowed mutably for the section, and `lhs` and `rhs`
+			// are only read. Each part's packing memory is its own `bytes` of the buffer taken
+			// from `stack` for the section.
+			unsafe {
+				let dst = MatMut::<T, usize, usize>::from_raw_parts_mut(
+					dptr.get().wrapping_offset(c0 as isize * (drs + dcs)),
+					m - c0,
+					c1 - c0,
+					drs,
+					dcs,
+				);
+				let lhs = MatRef::<T, usize, usize>::from_raw_parts(
+					lptr.get().wrapping_offset(c0 as isize * lrs),
+					m - c0,
+					k,
+					lrs,
+					lcs,
+				);
+				let rhs = MatRef::<T, usize, usize>::from_raw_parts(
+					rptr.get().wrapping_offset(c0 as isize * rcs),
+					k,
+					c1 - c0,
+					rrs,
+					rcs,
+				);
+				let stack = buf.map(|buf| {
+					MemStack::new(core::slice::from_raw_parts_mut(
+						buf.get().add(i * bytes),
+						bytes,
+					))
+				});
+				x86_tile(
+					instr, true, dst, accum, lhs, conj_lhs, rhs, conj_rhs,
+					alpha, stack,
+				)
+			}
+		});
+	}
+	#[cfg(not(feature = "threadteam"))]
+	unreachable!("a plan of several parts is made for a team")
 }
 
 /// One `t4a-gemm` call on one thread: `gemm_with_stack` with `Some(stack)`, `gemm` (its
@@ -532,11 +990,13 @@ fn t4a_tile<T: Native>(
 }
 
 /// One `t4a-private-gemm-x86` call on one thread: `gemm_with_stack` with `Some(stack)`,
-/// `gemm` (its thread-locals) with `None`.
+/// `gemm` (its thread-locals) with `None`; into the lower triangle of `dst` (`i >= j`) only
+/// when `lower`.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[allow(clippy::too_many_arguments)]
 fn x86_tile<T: Native>(
 	instr: private_gemm_x86::InstrSet,
+	lower: bool,
 	dst: MatMut<'_, T, usize, usize>,
 	accum: Accum,
 	lhs: MatRef<'_, T, usize, usize>,
@@ -573,11 +1033,15 @@ fn x86_tile<T: Native>(
 	);
 	let (conj_lhs, conj_rhs) = (conj_lhs.is_conj(), conj_rhs.is_conj());
 	let alpha = alpha as *const T as *const ();
+	// the lower triangle `i >= j` of `dst` only, or all of it
+	let kind = if lower { DstKind::Lower } else { DstKind::Full };
 	// SAFETY: the views give `m x n`, `m x k` and `k x n` matrices of `T`, valid at every
 	// in-bounds index with their strides (view invariant; strides are in elements, as the
 	// kernel takes them); `dst` is a unique view, so it overlaps neither operand; the index and
-	// diagonal pointers are core::ptr::null(), which selects the full product without them; `instr` was
-	// detected on this host; `alpha` points to a `T`, the type `T::DTYPE` names; one thread.
+	// diagonal pointers are core::ptr::null(), which selects the product without them; with
+	// `DstKind::Lower` the kernel reads and writes the entries `i >= j` of `dst` only, which
+	// lie inside it whatever its shape (colmat-rs passes rectangular parts the same way);
+	// `instr` was detected on this host; `alpha` points to a `T`, the type `T::DTYPE` names; one thread.
 	// `gemm_with_stack` takes `gemm_stack_bytes` bytes of `stack`, which already count the
 	// bytes it skips to align its pages (so any start will do).
 	unsafe {
@@ -597,7 +1061,7 @@ fn x86_tile<T: Native>(
 					dst_cs,
 					core::ptr::null(),
 					core::ptr::null(),
-					DstKind::Full,
+					kind,
 					accum,
 					lhs_ptr,
 					lhs_rs,
@@ -625,7 +1089,7 @@ fn x86_tile<T: Native>(
 				dst_cs,
 				core::ptr::null(),
 				core::ptr::null(),
-				DstKind::Full,
+				kind,
 				accum,
 				lhs_ptr,
 				lhs_rs,

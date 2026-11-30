@@ -7,6 +7,25 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `colmat-primitives`, `colmat-kernels`, `colmat-core` (#66; #54 stage 1, #60 step 4): the
+  triangular-output product (`gemmt`), the `herk`/`syrk` update of Cholesky's trailing matrix:
+  `dst ← [dst +] α·op(lhs)·op(rhs)` on a triangle of a square `dst` only, with the diagonal or
+  without it. `Backend<T>` gains `gemmt_plan(GemmtCall, ParShape)`, `gemmt_scratch`,
+  `gemmt_estimate`, `gemmt_run` and `gemmt_run_alloc` on the lower triangle; the driver
+  (`colmat_primitives::gemmt::{gemmt, gemmt_with_conj, gemmt_with_scratch, gemmt_scratch}`, and
+  the same entries in `colmat_core::linalg::gemmt` on the default backend) reaches the upper
+  triangle by transposing, and handles empty and depth-zero calls. `gemmt::{RecursivePlan,
+  run_recursive}` port colmat-rs's recursion (`mat_x_mat_into_lower_impl_unchecked`) over any
+  backend's product, with the products that run side by side each taking its own part of the
+  stack, so the plan's scratch covers the whole recursion; `GenericBackend` runs it, and so
+  does `NativeBackend` except on x86-64 with AVX2 and FMA or AVX-512F, where it calls
+  `t4a-private-gemm-x86` into the triangle (`DstKind::Lower`) and, on a team, cuts the triangle
+  into column ranges of equal area as colmat-rs does (§12 row 30). The conformance suite checks
+  it like the product (`gemmt_*`), including that nothing outside the triangle, which starts as NaN, is read or written, and
+  its macro is renamed `backend_conformance_tests!`.
+
 ### Changed
 
 - `colmat-base` (#60, step 1): a new crate holds what backends and drivers share: the views and
@@ -45,8 +64,8 @@ All notable changes are recorded here. The format follows
   to `colmat-kernels`.
 - `colmat-primitives` (#60, step 3): the conformance suite of `Backend<T>` (feature
   `conformance`, proposed in this trial), which a backend runs in its own tests through
-  `gemm_conformance_tests!`. It checks the result against a reference summed in `f64` within the
-  error bound, on 16 layouts of each operand, both accumulations and every conjugation, through
+  `gemm_conformance_tests!` (since renamed `backend_conformance_tests!`). It checks the result
+  against a reference summed in `f64` within the error bound, on 16 layouts of each operand, both accumulations and every conjugation, through
   `gemm_run` with exactly the plan's scratch, `gemm_run_alloc` and the driver; run-to-run
   reproducibility at `Par::Seq` and teams of 2 to 8; the bound across widths; that a plan is a
   function of its call and `ParShape`; and that `gemm_run` panics before writing on another

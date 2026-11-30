@@ -308,6 +308,7 @@ pub(super) fn native_gemm<T: Native>(
 			|dst, lhs, rhs, stack| {
 				x86_tile(
 					instr,
+					false,
 					dst,
 					accum,
 					lhs,

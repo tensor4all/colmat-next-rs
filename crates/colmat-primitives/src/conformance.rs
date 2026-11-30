@@ -10,18 +10,18 @@
 //! # Use
 //!
 //! Each check is a function that panics on the first violation, generic over the scalar (a
-//! [`Scalar`]) and the backend. [`gemm_conformance_tests!`](crate::gemm_conformance_tests)
+//! [`Scalar`]) and the backend. [`backend_conformance_tests!`](crate::backend_conformance_tests)
 //! writes one `#[test]` per check and scalar:
 //!
 //! ```ignore
 //! // in a test file of the backend's crate, with
 //! // `colmat-primitives = { ..., features = ["conformance"] }` among the dev-dependencies
-//! colmat_primitives::gemm_conformance_tests!(my_crate::MyBackend::new(); on_f64: f64, on_c64: c64);
+//! colmat_primitives::backend_conformance_tests!(my_crate::MyBackend::new(); on_f64: f64, on_c64: c64);
 //! ```
 //!
 //! # What it checks
 //!
-//! For the matrix product, the only primitive so far:
+//! For the matrix product:
 //!
 //! - **the result and its error bound** ([`gemm_matches_the_reference`]): every element against
 //!   a reference summed in `f64`, within the bound below, on 16 layouts of each operand (column-
@@ -42,6 +42,11 @@
 //!   empty stack when the plan needs scratch (§5.4); the driver panics on mismatched shapes. A
 //!   stack only slightly short is not tried: a [`StackReq`](dyn_stack::StackReq) counts the
 //!   worst case of its alignment, so an aligned buffer a little shorter may still hold it.
+//!
+//! For the triangular-output product ([`Backend::gemmt_run`], #66), the same five checks
+//! (`gemmt_*`), on the four triangles through the driver and on the lower ones through the
+//! backend; in the reference check every element outside the triangle starts as NaN, so that
+//! reading it fails the bound, and must still be NaN.
 //!
 //! The bound of element `(i, j)` is `(k + 2)·ε·|α|·Σ_p |a_ip|·|b_pj| + ε·(|dst_ij| + |ref|)`: the
 //! standard bound of a sum of `k` products in any order (Higham, *Accuracy and Stability of
@@ -76,6 +81,9 @@
 //!
 //! Moved from `colmat-core`'s matrix-product tests (#23, #53, #59; `colmat-kernels` since #60
 //! step 2) and written against the trait in #60 (step 3).
+
+mod gemmt;
+pub use gemmt::*;
 
 use crate::backend::{Backend, GemmCall};
 use crate::matmul as on;
@@ -798,18 +806,20 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 /// for the scalar `$T` (a [`Scalar`]). The module and `$T` are resolved in the calling module.
 ///
 /// ```ignore
-/// colmat_primitives::gemm_conformance_tests!(MyBackend::new(); on_f64: f64, on_c64: c64);
+/// colmat_primitives::backend_conformance_tests!(MyBackend::new(); on_f64: f64, on_c64: c64);
 /// ```
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
-/// `c64`. A module may not be named after a primitive type (`f64`), which it would shadow.
+/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`). A module may not be
+/// named after a primitive type (`f64`), which it would shadow.
 ///
 /// Without `colmat-primitives`'s feature `threadteam`, the checks that need a team are not
-/// written, and the others check `Par::Seq` only. The checks that need a team are ignored under Miri, where threadteam's pool does not
-/// run.
+/// written, and the others check `Par::Seq` only. Under Miri, where threadteam's pool does not
+/// run, the checks that need a team are ignored, and so are the checks of validation, whose
+/// products of order 128 are too slow there.
 #[cfg(feature = "threadteam")]
 #[macro_export]
-macro_rules! gemm_conformance_tests {
+macro_rules! backend_conformance_tests {
 	($backend:expr; $($module:ident: $T:ty),+ $(,)?) => {
 		$(
 			mod $module {
@@ -826,6 +836,26 @@ macro_rules! gemm_conformance_tests {
 					$crate::conformance::gemm_plan_is_a_function_of_its_inputs::<Scalar, _>(
 						&$backend,
 					);
+				}
+				#[test]
+				fn gemmt_matches_the_reference() {
+					$crate::conformance::gemmt_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn gemmt_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::gemmt_plan_is_a_function_of_its_inputs::<Scalar, _>(
+						&$backend,
+					);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn gemm_run_checks_its_inputs() {
+					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn gemmt_run_checks_its_inputs() {
+					$crate::conformance::gemmt_run_checks_its_inputs::<Scalar, _>(&$backend);
 				}
 				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
@@ -841,8 +871,15 @@ macro_rules! gemm_conformance_tests {
 				}
 				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
-				fn gemm_run_checks_its_inputs() {
-					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
+				fn gemmt_is_reproducible_per_width() {
+					$crate::conformance::gemmt_is_reproducible_per_width::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn gemmt_is_within_the_bound_across_widths() {
+					$crate::conformance::gemmt_is_within_the_bound_across_widths::<Scalar, _>(
+						&$backend,
+					);
 				}
 			}
 		)+
@@ -854,18 +891,20 @@ macro_rules! gemm_conformance_tests {
 /// for the scalar `$T` (a [`Scalar`]). The module and `$T` are resolved in the calling module.
 ///
 /// ```ignore
-/// colmat_primitives::gemm_conformance_tests!(MyBackend::new(); on_f64: f64, on_c64: c64);
+/// colmat_primitives::backend_conformance_tests!(MyBackend::new(); on_f64: f64, on_c64: c64);
 /// ```
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
-/// `c64`. A module may not be named after a primitive type (`f64`), which it would shadow.
+/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`). A module may not be
+/// named after a primitive type (`f64`), which it would shadow.
 ///
 /// Without `colmat-primitives`'s feature `threadteam`, the checks that need a team are not
-/// written, and the others check `Par::Seq` only. The checks that need a team are ignored under Miri, where threadteam's pool does not
-/// run.
+/// written, and the others check `Par::Seq` only. Under Miri, where threadteam's pool does not
+/// run, the checks that need a team are ignored, and so are the checks of validation, whose
+/// products of order 128 are too slow there.
 #[cfg(not(feature = "threadteam"))]
 #[macro_export]
-macro_rules! gemm_conformance_tests {
+macro_rules! backend_conformance_tests {
 	($backend:expr; $($module:ident: $T:ty),+ $(,)?) => {
 		$(
 			mod $module {
@@ -884,9 +923,24 @@ macro_rules! gemm_conformance_tests {
 					);
 				}
 				#[test]
-				#[cfg_attr(miri, ignore = "a product of 128^3 is too slow under Miri")]
+				fn gemmt_matches_the_reference() {
+					$crate::conformance::gemmt_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn gemmt_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::gemmt_plan_is_a_function_of_its_inputs::<Scalar, _>(
+						&$backend,
+					);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "a product of order 128 is too slow under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "a product of order 128 is too slow under Miri")]
+				fn gemmt_run_checks_its_inputs() {
+					$crate::conformance::gemmt_run_checks_its_inputs::<Scalar, _>(&$backend);
 				}
 			}
 		)+

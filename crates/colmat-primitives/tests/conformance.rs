@@ -7,7 +7,7 @@
 #![cfg(not(miri))]
 
 use colmat_primitives::GenericBackend;
-use colmat_primitives::gemm_conformance_tests;
+use colmat_primitives::backend_conformance_tests;
 use colmat_traits::{c32, c64};
 
-gemm_conformance_tests!(GenericBackend; on_f64: f64, on_f32: f32, on_c64: c64, on_c32: c32);
+backend_conformance_tests!(GenericBackend; on_f64: f64, on_f32: f32, on_c64: c64, on_c32: c32);

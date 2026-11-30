@@ -13,6 +13,8 @@
 //! - [`generic`]: [`GenericBackend`] and the generic kernels;
 //! - [`split`]: the team split of a product, which a backend may use for its plan;
 //! - [`matmul`]: the driver;
+//! - [`gemmt`]: the triangular-output product (`herk`/`syrk`): its driver, and the recursion over
+//!   any backend's product;
 //! - `trace` (feature `trace-plans`): the plans that ran;
 //! - `conformance` (feature `conformance`): the conformance suite a backend runs in its tests.
 //!
@@ -39,11 +41,12 @@ use colmat_base::*;
 pub mod backend;
 #[cfg(feature = "conformance")]
 pub mod conformance;
+pub mod gemmt;
 pub mod generic;
 pub mod matmul;
 pub mod split;
 #[cfg(feature = "trace-plans")]
 pub mod trace;
 
-pub use backend::{Backend, Estimate, GemmCall};
+pub use backend::{Backend, Estimate, GemmCall, GemmtCall};
 pub use generic::GenericBackend;
