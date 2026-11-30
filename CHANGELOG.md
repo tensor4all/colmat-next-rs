@@ -157,8 +157,8 @@ All notable changes are recorded here. The format follows
   size), that reached tens of gigabytes on x86-64 (`64 x 2000` on a team of 8), and `main`'s
   `test` job aborted on the allocation from #70 on. Each part is now sized for the two widths
   the even fork of `for_each_with_par` hands out (`width / parts`, rounded down or up), so a
-  team of `w` reserves `w` tiles of product scratch, or `w + 1` when a halving splits an odd
-  team. The scratch stays exact: the run cuts the stack with the same function.
+  team of `w` reserves at most `2·(w - 1)` tiles of product scratch (`w` where the widths
+  divide evenly). The scratch stays exact: the run cuts the stack with the same function.
 - `colmat-core` (#45): a product of depth above 512 on a team whose tiles are at most `64 x 64`
   (`f64` `257 x 3 x 513`, widths 2-8) rounded differently from `Par::Seq`. `t4a-gemm` cut the
   depth into chunks by the shape of each call; it is pinned to `745c4a7`, which contains
