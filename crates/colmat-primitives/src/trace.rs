@@ -44,6 +44,9 @@ pub enum Primitive {
 	Gemmt,
 	/// The triangular solve ([`Backend::trsm_run`](crate::Backend::trsm_run)).
 	Trsm,
+	/// The leaf of the Cholesky factorization
+	/// ([`Backend::potrf_leaf_run`](crate::Backend::potrf_leaf_run)).
+	PotrfLeaf,
 }
 
 /// A plan a backend can record: any `Debug` value with no borrows.

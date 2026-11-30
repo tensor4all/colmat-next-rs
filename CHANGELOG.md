@@ -9,6 +9,23 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `colmat-primitives`, `colmat-kernels` (#60 step 5; #54 stage 2): the leaf of the Cholesky
+  factorization (`potrf_leaf`) as a backend primitive, which the Cholesky driver will call on
+  its diagonal blocks. `Backend<T>` gains `potrf_leaf_plan(PotrfLeafCall, ParShape)`,
+  `potrf_leaf_scratch`, `potrf_leaf_estimate`, `potrf_leaf_run` and `potrf_leaf_run_alloc`;
+  `PotrfLeafCall` holds the strides of `a`, so that a plan may choose by them. A run factors
+  the lower triangle of `a` in place, `L·Lᴴ = A + E`, with colmat-rs's dynamic regularization
+  (`potrf::Regularization { epsilon, delta }`): it returns the number of replaced pivots
+  (`LeafInfo`) or the first pivot that is not positive (`NonPositivePivot`), and reads and
+  writes the lower triangle only. `colmat_primitives::potrf` ports colmat-rs's SIMD leaf
+  (`simd_cholesky_row_batch`) and its scalar fallback for LLT only (as decided on #60), with
+  the regularized diagonal set to `sqrt(delta)` (tensor4all/colmat-rs#332: colmat-rs leaves
+  `d / sqrt(delta)` there). `GenericBackend` runs it without staging; `NativeBackend`'s plans
+  copy a leaf of order at most 64 that is not column-major into a buffer of the plan's
+  scratch (colmat-rs#192), where colmat-rs used a per-thread buffer. The conformance suite
+  checks it (`potrf_leaf_*`, with a per-case margin `PotrfLeafBound` like `TrsmBound`), and
+  `backend_conformance_tests!` takes `potrf_leaf_bound: <expr>;`. `colmat-core` re-exports
+  `PotrfLeafCall` and `potrf`.
 - `colmat-primitives` (#60): the margin `c` of the conformance suite's residual bound for the
   triangular solve is a value per case, `conformance::TrsmBound`, instead of a constant. The
   default stays `2·(n + 2)` for every case. A backend documented to need a larger bound on

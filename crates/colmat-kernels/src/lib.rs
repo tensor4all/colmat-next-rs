@@ -23,6 +23,10 @@
 //! [`SolvePlan`](colmat_primitives::trsm::SolvePlan), made to stage a right-hand side whose
 //! column stride crowds one L1 set (`kernel-selection.md` §12 row 16).
 //!
+//! The Cholesky leaf (#60 step 5) has no plan of its own here either: it is
+//! [`LeafPlan`](colmat_primitives::potrf::LeafPlan), made to stage a leaf of order at most 64
+//! that is not column-major (colmat-rs#192).
+//!
 //! # Provenance
 //!
 //! The kernel calls are ported from colmat-rs at `71337cdc` (`faer/src/linalg/matmul/mod.rs`;

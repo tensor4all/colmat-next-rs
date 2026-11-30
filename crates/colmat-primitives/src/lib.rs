@@ -16,6 +16,8 @@
 //! - [`matmul`]: the driver;
 //! - [`gemmt`]: the triangular-output product (`herk`/`syrk`): its driver, and the recursion over
 //!   any backend's product;
+//! - [`potrf`]: the leaf of the Cholesky factorization: its contract, and the kernel every
+//!   backend of this repository runs;
 //! - [`trsm`]: the triangular solve: its driver, and the recursion over any backend's product;
 //! - `trace` (feature `trace-plans`): the plans that ran;
 //! - `conformance` (feature `conformance`): the conformance suite a backend runs in its tests.
@@ -46,10 +48,13 @@ pub mod conformance;
 pub mod gemmt;
 pub mod generic;
 pub mod matmul;
+pub mod potrf;
 pub mod split;
 #[cfg(feature = "trace-plans")]
 pub mod trace;
 pub mod trsm;
 
-pub use backend::{Backend, Estimate, GemmCall, GemmtCall, TrsmCall};
+pub use backend::{
+	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, TrsmCall,
+};
 pub use generic::GenericBackend;

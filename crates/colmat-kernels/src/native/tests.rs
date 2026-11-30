@@ -1079,3 +1079,129 @@ fn the_trace_records_the_trsm_plan() {
 	assert!(plans[1..].iter().all(|p| p.primitive() == Primitive::Gemm));
 	assert!(plans.len() > 1, "{plans:?}");
 }
+
+/// The native plan of the Cholesky leaf stages a leaf of order at most 64 that is not
+/// column-major (colmat-rs#192), its scratch holds the buffer, and the staged leaf gives the same
+/// bits as the column-major leaf of the same values (colmat-rs `leaf_stage`: "a row-major leaf is
+/// computed exactly as the column-major leaf"), with and without regularization. Above 64, and
+/// for a column-major leaf, it does not stage.
+#[test]
+fn the_staged_leaf_is_bitwise_the_column_major_one() {
+	use colmat_primitives::PotrfLeafCall;
+	use colmat_primitives::potrf::{LeafPlan, Regularization, leaf_scratch};
+	fn run<T: Scalar, B: Backend<T, PotrfLeafPlan = LeafPlan>>(backend: &B) {
+		let name = core::any::type_name::<T>();
+		let ns: &[usize] = if cfg!(miri) {
+			&[2, 9]
+		} else {
+			&[2, 9, 32, 33, 64]
+		};
+		for &n in ns {
+			// the strides of the owned copies below (a column stride may be padded)
+			let ld = Mat::<T>::zeros(n, n).col_stride();
+			let row = PotrfLeafCall::new(n, ld, 1);
+			let col = PotrfLeafCall::new(n, 1, ld);
+			let staged = backend.potrf_leaf_plan(row, ParShape::Seq);
+			assert!(
+				staged.stages(),
+				"{name} {n}: a row-major leaf is not staged"
+			);
+			assert!(!backend.potrf_leaf_plan(col, ParShape::Seq).stages());
+			assert!(
+				backend.potrf_leaf_scratch(&staged).size_bytes()
+					>= core::mem::size_of::<T>() * n * n,
+				"{name} {n}: the scratch does not hold the staging buffer"
+			);
+			assert!(
+				leaf_scratch::<T>(&staged)
+					== backend.potrf_leaf_scratch(&staged)
+			);
+			let mut rng = Rng(71 + n as u64);
+			let off = 1.0 / n as f64;
+			let values = Mat::<T>::from_fn(n, n, |i, j| {
+				if i == j {
+					T::from_parts(1.5 + 0.5 * rng.next(), 0.0)
+				} else {
+					let (re, im) = (rng.next() * off, rng.next() * off);
+					if i > j {
+						T::from_parts(re, im)
+					} else {
+						T::from_parts(f64::NAN, f64::NAN)
+					}
+				}
+			});
+			let ones = Mat::<T>::from_fn(n, n, |_, _| T::from_parts(1.0, 0.0));
+			let reg = Regularization::new(
+				<T::Real as colmat_traits::ComplexField>::from_f64_impl(1e-3),
+				<T::Real as colmat_traits::ComplexField>::from_f64_impl(1e-2),
+			);
+			for (m, reg) in [(&values, Regularization::default()), (&ones, reg)]
+			{
+				let mut cm = m.clone();
+				let mut rm = m.transpose().to_owned();
+				let plan = backend.potrf_leaf_plan(col, ParShape::Seq);
+				let r1 = backend.potrf_leaf_run_alloc(
+					&plan,
+					cm.as_mut().as_dyn_stride_mut(),
+					reg.clone(),
+					Par::Seq,
+				);
+				let r2 = backend.potrf_leaf_run_alloc(
+					&staged,
+					rm.as_mut().transpose_mut().as_dyn_stride_mut(),
+					reg.clone(),
+					Par::Seq,
+				);
+				assert!(r1 == r2, "{name} {n}: {r1:?} != {r2:?}");
+				for j in 0..n {
+					for i in j..n {
+						let (x, y) =
+							(cm[(i, j)].to_parts(), rm[(j, i)].to_parts());
+						assert!(
+							(x.0.to_bits(), x.1.to_bits())
+								== (y.0.to_bits(), y.1.to_bits()),
+							"{name} {n} {reg:?}: ({i}, {j}) differs: {x:?} {y:?}"
+						);
+					}
+				}
+			}
+		}
+		let wide = backend
+			.potrf_leaf_plan(PotrfLeafCall::new(65, 65, 1), ParShape::Seq);
+		assert!(!wide.stages(), "{name}: a leaf of 65 is staged");
+	}
+	run::<f64, _>(&NativeBackend);
+	run::<f32, _>(&NativeBackend);
+	run::<c64, _>(&NativeBackend);
+	run::<c32, _>(&NativeBackend);
+}
+
+/// With `trace-plans`, the Cholesky leaf records its plan.
+#[cfg(all(feature = "trace-plans", not(miri)))]
+#[test]
+fn the_trace_records_the_potrf_leaf_plan() {
+	use colmat_primitives::PotrfLeafCall;
+	use colmat_primitives::potrf::{LeafPlan, Regularization, potrf_leaf};
+	use colmat_primitives::trace::{Primitive, record};
+	let mut a =
+		Mat::<f64>::from_fn(20, 20, |i, j| if i == j { 2.0 } else { 0.01 });
+	let (r, plans) = record(|| {
+		potrf_leaf(
+			&NativeBackend,
+			a.as_mut().as_dyn_stride_mut(),
+			Regularization::default(),
+		)
+	});
+	assert!(r.is_ok());
+	assert_eq!(plans.len(), 1, "{plans:?}");
+	assert_eq!(plans[0].primitive(), Primitive::PotrfLeaf);
+	let plan = *plans[0].plan::<LeafPlan>().unwrap();
+	assert_eq!(
+		plan,
+		Backend::<f64>::potrf_leaf_plan(
+			&NativeBackend,
+			PotrfLeafCall::new(20, 1, a.col_stride()),
+			ParShape::Seq
+		)
+	);
+}

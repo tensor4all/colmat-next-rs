@@ -76,6 +76,22 @@
 //! - **NaN where the solve must not read**: every entry of `A` outside the triangle, and its
 //!   diagonal for a unit solve. One read carries a NaN into `X̂` and out of the bound.
 //!
+//! For the Cholesky leaf ([`Backend::potrf_leaf_run`], #60 step 5), five checks
+//! (`potrf_leaf_*`), on the 16 layouts and through [`Backend::potrf_leaf_run`],
+//! [`Backend::potrf_leaf_run_alloc`] and [`potrf_leaf`](crate::potrf::potrf_leaf):
+//!
+//! - **The residual:** every element of the lower triangle of `L·Lᴴ - A` must be within
+//!   `c·ε·(|L|·|Lᴴ|)`, the componentwise backward error of the Cholesky factorization (Higham,
+//!   ibid., Theorem 10.3: `γ_{n+1}·|L|·|Lᴴ|`), doubled as for the solve. `c` is a value per case
+//!   ([`PotrfLeafBound`]), `2·(n + 2)` by default, as for the solve. The matrices are diagonally
+//!   dominant and Hermitian, with NaN above the diagonal, which must still be NaN after the
+//!   leaf (neither read nor written).
+//! - **The regularization** ([`potrf_leaf_regularizes`]): the count of replaced pivots, their
+//!   diagonal entry `sqrt(delta)` exactly (colmat-rs#332), the residual elsewhere, and the index
+//!   of the first failing pivot without it.
+//! - **Run-to-run reproducibility**, **the plan** as a function of its inputs (width 1), and
+//!   **validation before writing**.
+//!
 //! The suite checks the products that the driver hands to a backend: `m`, `n` and `k` of at
 //! least 2 (the driver computes the empty, vector and rank-one cases itself). Through the driver
 //! it covers every shape.
@@ -104,8 +120,10 @@
 //! step 2) and written against the trait in #60 (step 3).
 
 mod gemmt;
+mod potrf;
 mod trsm;
 pub use gemmt::*;
+pub use potrf::*;
 pub use trsm::*;
 
 use crate::backend::{Backend, GemmCall};
@@ -833,12 +851,14 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 /// ```
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
-/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`). A module
+/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`,
+/// `potrf_leaf_*`). A module
 /// may not be named after a primitive type (`f64`), which it would shadow.
 ///
-/// A backend with documented exceptions to the residual bound of the triangular solve passes
-/// them as a [`TrsmBound`](crate::conformance::TrsmBound), an expression evaluated in each test
-/// that takes it:
+/// A backend with documented exceptions to the residual bound of the triangular solve or of the
+/// Cholesky leaf passes them as a [`TrsmBound`](crate::conformance::TrsmBound) (`trsm_bound:`)
+/// or a [`PotrfLeafBound`](crate::conformance::PotrfLeafBound) (`potrf_leaf_bound:`, after
+/// `trsm_bound:` when both are given), expressions evaluated in each test that takes them:
 ///
 /// ```ignore
 /// colmat_primitives::backend_conformance_tests!(
@@ -855,7 +875,12 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 #[cfg(feature = "threadteam")]
 #[macro_export]
 macro_rules! backend_conformance_tests {
-	($backend:expr; trsm_bound: $bound:expr; $($module:ident: $T:ty),+ $(,)?) => {
+	(
+		$backend:expr;
+		trsm_bound: $bound:expr;
+		potrf_leaf_bound: $pbound:expr;
+		$($module:ident: $T:ty),+ $(,)?
+	) => {
 		$(
 			mod $module {
 				#[allow(unused_imports)]
@@ -895,6 +920,27 @@ macro_rules! backend_conformance_tests {
 					);
 				}
 				#[test]
+				fn potrf_leaf_matches_the_reference() {
+					$crate::conformance::potrf_leaf_matches_the_reference_with::<Scalar, _>(
+						&$backend, &$pbound,
+					);
+				}
+				#[test]
+				fn potrf_leaf_regularizes() {
+					$crate::conformance::potrf_leaf_regularizes::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn potrf_leaf_is_reproducible() {
+					$crate::conformance::potrf_leaf_is_reproducible::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn potrf_leaf_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::potrf_leaf_plan_is_a_function_of_its_inputs::<
+						Scalar,
+						_,
+					>(&$backend);
+				}
+				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
@@ -908,6 +954,13 @@ macro_rules! backend_conformance_tests {
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn trsm_run_checks_its_inputs() {
 					$crate::conformance::trsm_run_checks_its_inputs::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn potrf_leaf_run_checks_its_inputs() {
+					$crate::conformance::potrf_leaf_run_checks_its_inputs::<Scalar, _>(
+						&$backend,
+					);
 				}
 				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
@@ -949,10 +1002,27 @@ macro_rules! backend_conformance_tests {
 			}
 		)+
 	};
+	($backend:expr; trsm_bound: $bound:expr; $($module:ident: $T:ty),+ $(,)?) => {
+		$crate::backend_conformance_tests!(
+			$backend;
+			trsm_bound: $bound;
+			potrf_leaf_bound: $crate::conformance::PotrfLeafBound::default();
+			$($module: $T),+
+		);
+	};
+	($backend:expr; potrf_leaf_bound: $pbound:expr; $($module:ident: $T:ty),+ $(,)?) => {
+		$crate::backend_conformance_tests!(
+			$backend;
+			trsm_bound: $crate::conformance::TrsmBound::default();
+			potrf_leaf_bound: $pbound;
+			$($module: $T),+
+		);
+	};
 	($backend:expr; $($module:ident: $T:ty),+ $(,)?) => {
 		$crate::backend_conformance_tests!(
 			$backend;
 			trsm_bound: $crate::conformance::TrsmBound::default();
+			potrf_leaf_bound: $crate::conformance::PotrfLeafBound::default();
 			$($module: $T),+
 		);
 	};
@@ -967,12 +1037,14 @@ macro_rules! backend_conformance_tests {
 /// ```
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
-/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`). A module
+/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`,
+/// `potrf_leaf_*`). A module
 /// may not be named after a primitive type (`f64`), which it would shadow.
 ///
-/// A backend with documented exceptions to the residual bound of the triangular solve passes
-/// them as a [`TrsmBound`](crate::conformance::TrsmBound), an expression evaluated in each test
-/// that takes it:
+/// A backend with documented exceptions to the residual bound of the triangular solve or of the
+/// Cholesky leaf passes them as a [`TrsmBound`](crate::conformance::TrsmBound) (`trsm_bound:`)
+/// or a [`PotrfLeafBound`](crate::conformance::PotrfLeafBound) (`potrf_leaf_bound:`, after
+/// `trsm_bound:` when both are given), expressions evaluated in each test that takes them:
 ///
 /// ```ignore
 /// colmat_primitives::backend_conformance_tests!(
@@ -989,7 +1061,12 @@ macro_rules! backend_conformance_tests {
 #[cfg(not(feature = "threadteam"))]
 #[macro_export]
 macro_rules! backend_conformance_tests {
-	($backend:expr; trsm_bound: $bound:expr; $($module:ident: $T:ty),+ $(,)?) => {
+	(
+		$backend:expr;
+		trsm_bound: $bound:expr;
+		potrf_leaf_bound: $pbound:expr;
+		$($module:ident: $T:ty),+ $(,)?
+	) => {
 		$(
 			mod $module {
 				#[allow(unused_imports)]
@@ -1029,6 +1106,27 @@ macro_rules! backend_conformance_tests {
 					);
 				}
 				#[test]
+				fn potrf_leaf_matches_the_reference() {
+					$crate::conformance::potrf_leaf_matches_the_reference_with::<Scalar, _>(
+						&$backend, &$pbound,
+					);
+				}
+				#[test]
+				fn potrf_leaf_regularizes() {
+					$crate::conformance::potrf_leaf_regularizes::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn potrf_leaf_is_reproducible() {
+					$crate::conformance::potrf_leaf_is_reproducible::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn potrf_leaf_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::potrf_leaf_plan_is_a_function_of_its_inputs::<
+						Scalar,
+						_,
+					>(&$backend);
+				}
+				#[test]
 				#[cfg_attr(miri, ignore = "a product of order 128 is too slow under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
@@ -1043,13 +1141,36 @@ macro_rules! backend_conformance_tests {
 				fn trsm_run_checks_its_inputs() {
 					$crate::conformance::trsm_run_checks_its_inputs::<Scalar, _>(&$backend);
 				}
+				#[test]
+				fn potrf_leaf_run_checks_its_inputs() {
+					$crate::conformance::potrf_leaf_run_checks_its_inputs::<Scalar, _>(
+						&$backend,
+					);
+				}
 			}
 		)+
+	};
+	($backend:expr; trsm_bound: $bound:expr; $($module:ident: $T:ty),+ $(,)?) => {
+		$crate::backend_conformance_tests!(
+			$backend;
+			trsm_bound: $bound;
+			potrf_leaf_bound: $crate::conformance::PotrfLeafBound::default();
+			$($module: $T),+
+		);
+	};
+	($backend:expr; potrf_leaf_bound: $pbound:expr; $($module:ident: $T:ty),+ $(,)?) => {
+		$crate::backend_conformance_tests!(
+			$backend;
+			trsm_bound: $crate::conformance::TrsmBound::default();
+			potrf_leaf_bound: $pbound;
+			$($module: $T),+
+		);
 	};
 	($backend:expr; $($module:ident: $T:ty),+ $(,)?) => {
 		$crate::backend_conformance_tests!(
 			$backend;
 			trsm_bound: $crate::conformance::TrsmBound::default();
+			potrf_leaf_bound: $crate::conformance::PotrfLeafBound::default();
 			$($module: $T),+
 		);
 	};
