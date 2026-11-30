@@ -400,6 +400,65 @@ fn native_trsm_allocates_nothing_from_the_first_call() {
 	on_fresh_threads(check_native_trsm);
 }
 
+/// The native Cholesky leaf with a stack of its plan's scratch, column-major and row-major (the
+/// staged path), with and without regularization.
+fn check_native_potrf_leaf(mut par: Par<'_>) {
+	use colmat_core::potrf::Regularization;
+	use colmat_core::{Backend, NativeBackend, PotrfLeafCall};
+	let degree = par.degree();
+	for n in [9usize, 32, 64, 65] {
+		let m = Mat::from_fn(n, n, |i, j| if i == j { 2.0 } else { 0.01 });
+		let ones = Mat::from_fn(n, n, |_, _| 1.0f64);
+		for (values, reg) in [
+			(&m, Regularization::default()),
+			(&ones, Regularization::new(1e-3, 1e-2)),
+		] {
+			for row_major in [false, true] {
+				let mut a = if row_major {
+					values.transpose().to_owned()
+				} else {
+					values.clone()
+				};
+				let mut view = a.as_mut();
+				if row_major {
+					view = view.transpose_mut();
+				}
+				let view = view.as_dyn_stride_mut();
+				let call =
+					PotrfLeafCall::new(n, view.row_stride(), view.col_stride());
+				let plan = Backend::<f64>::potrf_leaf_plan(
+					&NativeBackend,
+					call,
+					par.shape(),
+				);
+				let mut buf = MemBuffer::new(
+					Backend::<f64>::potrf_leaf_scratch(&NativeBackend, &plan),
+				);
+				let n_alloc = allocations(|| {
+					Backend::<f64>::potrf_leaf_run(
+						&NativeBackend,
+						&plan,
+						view,
+						reg,
+						par.reborrow(),
+						MemStack::new(&mut buf),
+					)
+					.unwrap();
+				});
+				assert_eq!(
+					n_alloc, 0,
+					"native potrf_leaf f64 {n} row-major {row_major} {reg:?} on {degree}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn native_potrf_leaf_allocates_nothing_from_the_first_call() {
+	on_fresh_threads(check_native_potrf_leaf);
+}
+
 /// Runs `f` on a team of `width` participants whose members are marked as participating.
 #[cfg(feature = "threadteam")]
 fn with_marked_team(width: usize, f: impl FnOnce(Par<'_>)) {

@@ -6,11 +6,17 @@ use colmat_primitives::gemmt::{
 	RecursivePlan, recursive_scratch, run_recursive,
 };
 use colmat_primitives::generic::{generic_ns_per_mac, run_generic};
+use colmat_primitives::potrf::{
+	LeafInfo, LeafPlan, NonPositivePivot, Regularization, leaf_scratch,
+	run_leaf,
+};
 use colmat_primitives::split::{
 	TilePlan, split_product, split_product_scratch,
 };
 use colmat_primitives::trsm::{SolvePlan, run_solve, solve_scratch};
-use colmat_primitives::{Backend, Estimate, GemmCall, GemmtCall, TrsmCall};
+use colmat_primitives::{
+	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, TrsmCall,
+};
 use colmat_traits::ComplexField;
 use dyn_stack::{MemStack, StackReq};
 
@@ -28,6 +34,9 @@ use dyn_stack::{MemStack, StackReq};
 ///   [`colmat_primitives::trsm`] over these products, and its plans stage a right-hand side whose
 ///   column stride crowds one L1 set (`kernel-selection.md` §12 row 16). There is no native
 ///   solve kernel: colmat-rs has none either.
+/// - The Cholesky leaf ([`Backend::potrf_leaf_run`]) runs the kernel of
+///   [`colmat_primitives::potrf`], colmat-rs's SIMD leaf, and its plans stage a leaf of order at
+///   most 64 that is not column-major into a buffer of the plan's scratch (colmat-rs#192).
 ///
 /// # Allocation
 ///
@@ -383,6 +392,42 @@ macro_rules! native {
 				#[cfg(feature = "trace-plans")]
 				colmat_primitives::trace::note(colmat_primitives::trace::Primitive::Trsm, plan);
 				run_solve(self, plan, tri, conj_tri, rhs, par, stack)
+			}
+
+			type PotrfLeafPlan = LeafPlan;
+
+			/// The leaf's kernel of `colmat_primitives::potrf`, staging a leaf of order at most
+			/// 64 that is not column-major into a buffer of the plan's scratch (colmat-rs#192).
+			#[inline]
+			fn potrf_leaf_plan(&self, call: PotrfLeafCall, par: ParShape) -> LeafPlan {
+				LeafPlan::new(call, par, native_ns_per_mac::<$ty>(), true)
+			}
+
+			/// The square roots of the pivots and the staging buffer.
+			fn potrf_leaf_scratch(&self, plan: &LeafPlan) -> StackReq {
+				leaf_scratch::<$ty>(plan)
+			}
+
+			#[inline]
+			fn potrf_leaf_estimate(&self, plan: &LeafPlan) -> Estimate {
+				plan.estimate()
+			}
+
+			fn potrf_leaf_run(
+				&self,
+				plan: &LeafPlan,
+				a: MatMut<'_, $ty, usize, usize>,
+				regularization: Regularization<<$ty as ComplexField>::Real>,
+				par: Par<'_>,
+				stack: &mut MemStack,
+			) -> Result<LeafInfo, NonPositivePivot> {
+				plan.check(&a, &par);
+				#[cfg(feature = "trace-plans")]
+				colmat_primitives::trace::note(
+					colmat_primitives::trace::Primitive::PotrfLeaf,
+					plan,
+				);
+				run_leaf(plan, a, regularization, stack)
 			}
 		}
 

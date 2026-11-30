@@ -8,8 +8,9 @@
 //! kernels colmat-rs uses. Dispatch is static: a driver is monomorphised per backend.
 //!
 //! The trait holds the matrix product (P1; design record §5), its triangular-output variant
-//! ([`Backend::gemmt_run`], the `herk`/`syrk` update; #66) and the triangular solve
-//! ([`Backend::trsm_run`], #66). The contract of the product is what a driver may rely on
+//! ([`Backend::gemmt_run`], the `herk`/`syrk` update; #66), the triangular solve
+//! ([`Backend::trsm_run`], #66) and the leaf of the Cholesky factorization
+//! ([`Backend::potrf_leaf_run`], #60 step 5). The contract of the product is what a driver may rely on
 //! whichever backend runs it, and the triangular-output product keeps it on the lower triangle:
 //!
 //! - `dst` is `m x n`, `lhs` is `m x k`, `rhs` is `k x n`, with any strides; `dst` does not alias
@@ -47,6 +48,7 @@
 //! The trait makes no stability promise until Cholesky, LU and QR run on it (#54, stage 4):
 //! adding a primitive breaks the backends of third parties (§11.5).
 
+use crate::potrf::{LeafInfo, NonPositivePivot, Regularization};
 use colmat_base::mat::{MatMut, MatRef};
 use colmat_base::{Accum, Conj, Par, ParShape};
 use colmat_traits::ComplexField;
@@ -143,6 +145,36 @@ impl TrsmCall {
 			unit,
 			rhs_row_stride,
 			rhs_col_stride,
+		}
+	}
+}
+
+/// The call a Cholesky-leaf plan is made for: the lower triangle of an `n x n` `a` factored in
+/// place, and the strides of `a`.
+///
+/// The strides are in the call because a plan may choose by them: `NativeBackend` copies a leaf
+/// that is not column-major into a buffer of its scratch (colmat-rs `leaf_stage`; the maintainer
+/// on #60: "the non-column-major staging buffer becomes plan scratch"). Built with
+/// [`PotrfLeafCall::new`], since fields may be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PotrfLeafCall {
+	/// The order of `a`.
+	pub n: usize,
+	/// The row stride of `a`.
+	pub row_stride: isize,
+	/// The column stride of `a`.
+	pub col_stride: isize,
+}
+
+impl PotrfLeafCall {
+	/// The call of a leaf of order `n` with strides `(row_stride, col_stride)`.
+	#[inline]
+	pub const fn new(n: usize, row_stride: isize, col_stride: isize) -> Self {
+		Self {
+			n,
+			row_stride,
+			col_stride,
 		}
 	}
 }
@@ -381,5 +413,68 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 			None => MemStack::new(&mut empty),
 		};
 		self.trsm_run(plan, tri, conj_tri, rhs, par, stack)
+	}
+
+	/// The backend's choice for one Cholesky leaf. `Eq` as [`Backend::GemmPlan`].
+	type PotrfLeafPlan: Copy
+		+ PartialEq
+		+ Eq
+		+ core::fmt::Debug
+		+ Send
+		+ Sync
+		+ 'static;
+
+	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
+	fn potrf_leaf_plan(
+		&self,
+		call: PotrfLeafCall,
+		par: ParShape,
+	) -> Self::PotrfLeafPlan;
+
+	/// The scratch [`Backend::potrf_leaf_run`] needs for `plan`.
+	fn potrf_leaf_scratch(&self, plan: &Self::PotrfLeafPlan) -> StackReq;
+
+	/// The serial time and the width of `plan`, for a driver's decisions.
+	fn potrf_leaf_estimate(&self, plan: &Self::PotrfLeafPlan) -> Estimate;
+
+	/// The leaf, as `plan` says: the lower triangle of `a` factored in place, `A + E = L·Lᴴ`,
+	/// with the dynamic `regularization`. The contract (what is read and written, `E`, the
+	/// failure) is in [`crate::potrf`]; the rest is that of [`Backend::gemm_run`]: no allocation
+	/// beyond `stack`, the participants of `par` only, and the same bits for the same plan and
+	/// view.
+	///
+	/// # Panics
+	///
+	/// When `a` is not of `plan`'s call (its order and its strides), or `par` is not of its
+	/// parallelism; when `stack` cannot hold [`Backend::potrf_leaf_scratch`] of `plan`. Each
+	/// before `a` is written.
+	fn potrf_leaf_run(
+		&self,
+		plan: &Self::PotrfLeafPlan,
+		a: MatMut<'_, T, usize, usize>,
+		regularization: Regularization<T::Real>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<LeafInfo, NonPositivePivot>;
+
+	/// [`Backend::potrf_leaf_run`] with working memory the backend finds itself, as
+	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
+	/// [`Backend::potrf_leaf_scratch`] (nothing when it is empty) and calls
+	/// [`Backend::potrf_leaf_run`].
+	fn potrf_leaf_run_alloc(
+		&self,
+		plan: &Self::PotrfLeafPlan,
+		a: MatMut<'_, T, usize, usize>,
+		regularization: Regularization<T::Real>,
+		par: Par<'_>,
+	) -> Result<LeafInfo, NonPositivePivot> {
+		let req = self.potrf_leaf_scratch(plan);
+		let mut empty = [];
+		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
+		let stack = match &mut buf {
+			Some(buf) => MemStack::new(buf),
+			None => MemStack::new(&mut empty),
+		};
+		self.potrf_leaf_run(plan, a, regularization, par, stack)
 	}
 }

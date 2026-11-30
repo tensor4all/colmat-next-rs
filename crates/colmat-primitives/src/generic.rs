@@ -22,10 +22,16 @@
 //! - the dot product and the kernels run their arithmetic as colmat-rs does (four accumulators
 //!   for a dot product, `KC`/`NC` blocking), so their rounding is the same.
 
-use crate::backend::{Backend, Estimate, GemmCall, GemmtCall, TrsmCall};
+use crate::backend::{
+	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, TrsmCall,
+};
 use crate::col::{ColMut, ColRef};
 use crate::gemmt::{RecursivePlan, recursive_scratch, run_recursive};
 use crate::mat::{AsMatMut, MatMut, MatRef};
+use crate::potrf::{
+	LeafInfo, LeafPlan, NonPositivePivot, Regularization, leaf_scratch,
+	run_leaf,
+};
 use crate::row::RowRef;
 use crate::split::{TilePlan, split_product};
 use crate::trsm::{SolvePlan, run_solve, solve_scratch};
@@ -836,6 +842,39 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::Trsm, plan);
 		run_solve(self, plan, tri, conj_tri, rhs, par, stack)
+	}
+
+	type PotrfLeafPlan = LeafPlan;
+
+	/// The leaf's kernel without staging: the generic backend is the reference, and a leaf that
+	/// is not column-major runs the scalar kernel on it as it is.
+	#[inline]
+	fn potrf_leaf_plan(&self, call: PotrfLeafCall, par: ParShape) -> LeafPlan {
+		LeafPlan::new(call, par, generic_ns_per_mac::<T>(), false)
+	}
+
+	/// The square roots of the pivots.
+	fn potrf_leaf_scratch(&self, plan: &LeafPlan) -> StackReq {
+		leaf_scratch::<T>(plan)
+	}
+
+	#[inline]
+	fn potrf_leaf_estimate(&self, plan: &LeafPlan) -> Estimate {
+		plan.estimate()
+	}
+
+	fn potrf_leaf_run(
+		&self,
+		plan: &LeafPlan,
+		a: MatMut<'_, T, usize, usize>,
+		regularization: Regularization<T::Real>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<LeafInfo, NonPositivePivot> {
+		plan.check(&a, &par);
+		#[cfg(feature = "trace-plans")]
+		crate::trace::note(crate::trace::Primitive::PotrfLeaf, plan);
+		run_leaf(plan, a, regularization, stack)
 	}
 }
 

@@ -7,9 +7,12 @@
 use colmat_base::{Accum, Conj, MatMut, MatRef, Par, ParShape};
 use colmat_primitives::GenericBackend;
 use colmat_primitives::backend::{
-	Backend, Estimate, GemmCall, GemmtCall, TrsmCall,
+	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, TrsmCall,
 };
 use colmat_primitives::gemmt::RecursivePlan;
+use colmat_primitives::potrf::{
+	LeafInfo, LeafPlan, NonPositivePivot, Regularization,
+};
 use colmat_primitives::split::TilePlan;
 use colmat_primitives::trsm::{
 	SolvePlan, Triangular, solve_scratch, trsm_scratch,
@@ -107,6 +110,35 @@ impl Backend<f64> for TileStack {
 		_: Par<'_>,
 		_: &mut MemStack,
 	) {
+		unreachable!("only queried")
+	}
+
+	type PotrfLeafPlan = LeafPlan;
+
+	fn potrf_leaf_plan(&self, call: PotrfLeafCall, par: ParShape) -> LeafPlan {
+		<GenericBackend as Backend<f64>>::potrf_leaf_plan(
+			&GenericBackend,
+			call,
+			par,
+		)
+	}
+
+	fn potrf_leaf_scratch(&self, _: &LeafPlan) -> StackReq {
+		unreachable!("only the solve is queried")
+	}
+
+	fn potrf_leaf_estimate(&self, plan: &LeafPlan) -> Estimate {
+		plan.estimate()
+	}
+
+	fn potrf_leaf_run(
+		&self,
+		_: &LeafPlan,
+		_: MatMut<'_, f64, usize, usize>,
+		_: Regularization<f64>,
+		_: Par<'_>,
+		_: &mut MemStack,
+	) -> Result<LeafInfo, NonPositivePivot> {
 		unreachable!("only queried")
 	}
 }
