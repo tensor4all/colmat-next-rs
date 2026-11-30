@@ -8,6 +8,7 @@ use super::{Rng, Scalar, abs};
 use crate::backend::{Backend, TrsmCall};
 use crate::trsm::{Triangular, trsm_scratch, trsm_with_scratch};
 use crate::{Conj, Mat, Par, ParShape};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::vec::Vec;
 use colmat_base::test_support::{Strided, layouts};
@@ -88,7 +89,146 @@ fn op_entry<T: Scalar>(
 	if conj.is_conj() { (re, -im) } else { (re, im) }
 }
 
-/// The residual `(op(A)·X̂ - B)_ij` and its bound (see the [suite's
+/// One case of the residual checks of the triangular solve: what a [`TrsmBound`] exception
+/// is chosen by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TrsmCase {
+	/// The order of the triangle.
+	pub n: usize,
+	/// The number of right-hand sides.
+	pub k: usize,
+	/// The triangle solved with.
+	pub triangular: Triangular,
+	/// Whether the triangle is conjugated.
+	pub conj: Conj,
+	/// The width the solve runs on: 1 for `Par::Seq`, otherwise the size of the team.
+	pub width: usize,
+}
+
+impl TrsmCase {
+	/// A case of `n x n` triangle and `k` right-hand sides, solved with `triangular`, conjugated
+	/// or not, on `width` (1 for `Par::Seq`).
+	pub fn new(
+		n: usize,
+		k: usize,
+		triangular: Triangular,
+		conj: Conj,
+		width: usize,
+	) -> Self {
+		Self {
+			n,
+			k,
+			triangular,
+			conj,
+			width,
+		}
+	}
+}
+
+/// An exception of a [`TrsmBound`]: the margin of the cases it gives one for, and why.
+#[derive(Clone, Copy, Debug)]
+struct TrsmException {
+	reason: &'static str,
+	c: fn(&TrsmCase) -> Option<f64>,
+}
+
+/// The margin `c` of the residual bound of the triangular solve, per case (see the [suite's
+/// documentation](crate::conformance)).
+///
+/// The default gives every case `c = 2·(n + 2)`. A backend that is documented to need a larger
+/// bound on some cases states each such exception with [`TrsmBound::with_exception`], its reason
+/// included, and passes the bound to [`trsm_matches_the_reference_with`] and
+/// [`trsm_is_within_the_bound_across_widths_with`] (or to
+/// [`backend_conformance_tests!`](crate::backend_conformance_tests)). An exception can only raise
+/// the margin, and the checks print how many cases each one covered, so a looser check is
+/// never silent.
+///
+/// ```
+/// use colmat_primitives::conformance::{TrsmBound, TrsmCase};
+///
+/// // e.g. a backend whose blocked solve rounds twice per block above order 128
+/// let bound = TrsmBound::default().with_exception(
+///     "two roundings per block above order 128 (documented in MyBackend::trsm_run)",
+///     |case: &TrsmCase| (case.n > 128).then_some(4.0 * (case.n as f64 + 2.0)),
+/// );
+/// # let _ = bound;
+/// ```
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct TrsmBound {
+	exceptions: Vec<TrsmException>,
+}
+
+impl TrsmBound {
+	/// The default margin of a solve of order `n`: `2·(n + 2)`.
+	pub fn default_c(n: usize) -> f64 {
+		2.0 * (n as f64 + 2.0)
+	}
+
+	/// This bound with one more exception: `c` gives the margin of the cases it applies to and
+	/// `None` for the others. Where two exceptions apply, the first one added is taken.
+	///
+	/// # Panics
+	///
+	/// When `reason` is empty: an exception is documented.
+	#[must_use]
+	pub fn with_exception(
+		mut self,
+		reason: &'static str,
+		c: fn(&TrsmCase) -> Option<f64>,
+	) -> Self {
+		assert!(
+			!reason.trim().is_empty(),
+			"a trsm bound exception needs its reason"
+		);
+		self.exceptions.push(TrsmException { reason, c });
+		self
+	}
+
+	/// The margin of `case`, and the reason of the exception that gave it, if one did.
+	///
+	/// # Panics
+	///
+	/// When an exception gives a margin that is not finite or is below
+	/// [`TrsmBound::default_c`]: an exception raises the margin, it does not lower it.
+	pub fn c(&self, case: &TrsmCase) -> (f64, Option<&'static str>) {
+		let default = Self::default_c(case.n);
+		for e in &self.exceptions {
+			if let Some(c) = (e.c)(case) {
+				assert!(
+					c.is_finite() && c >= default,
+					"{case:?}: the exception \"{}\" gives c = {c}, below the default {default}",
+					e.reason
+				);
+				return (c, Some(e.reason));
+			}
+		}
+		(default, None)
+	}
+}
+
+/// How many cases each exception covered, by reason.
+#[derive(Default)]
+struct Tally(BTreeMap<&'static str, usize>);
+
+impl Tally {
+	fn add(&mut self, reason: Option<&'static str>) {
+		if let Some(reason) = reason {
+			*self.0.entry(reason).or_default() += 1;
+		}
+	}
+
+	fn print(&self, check: &str) {
+		for (reason, cases) in &self.0 {
+			std::println!(
+				"{check}: {cases} cases under the exception \"{reason}\""
+			);
+		}
+	}
+}
+
+/// The residual `(op(A)·X̂ - B)_ij` and its bound with the margin `c` (see the [suite's
 /// documentation](crate::conformance)).
 /// Not part of the suite's interface.
 #[doc(hidden)]
@@ -101,6 +241,7 @@ pub fn trsm_residual<T: Scalar>(
 	x: impl Fn(usize) -> T,
 	b: T,
 	i: usize,
+	c: f64,
 ) -> (f64, f64) {
 	let mut acc = (0.0, 0.0);
 	let mut mag = 0.0;
@@ -116,7 +257,7 @@ pub fn trsm_residual<T: Scalar>(
 	}
 	let b = b.to_parts();
 	let res = abs((acc.0 - b.0, acc.1 - b.1));
-	let mut bound = 2.0 * (n as f64 + 2.0) * T::EPS * (mag + abs(b));
+	let mut bound = c * T::EPS * (mag + abs(b));
 	if T::EPS == f64::EPSILON {
 		bound *= 2.0;
 	}
@@ -133,18 +274,20 @@ fn aliased_stride<T>() -> isize {
 }
 
 /// Runs the solve with the `triangular` part of a strided `A` against a strided `B` of the given
-/// layouts, and checks every element's residual, and the padding of both buffers.
+/// layouts, and checks every element's residual with the margin `bound` gives the case, and the
+/// padding of both buffers. Returns the reason of the exception that gave the margin, if one did.
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 fn check<T: Scalar, B: Backend<T>>(
 	backend: &B,
+	bound: &TrsmBound,
 	entry: Entry,
 	rng: &mut Rng,
 	(n, k): (usize, usize),
 	(la, lb): ((isize, isize), (isize, isize)),
 	triangular: Triangular,
 	conj: Conj,
-) {
+) -> Option<&'static str> {
 	let pad = T::from_parts(7.25, -3.5);
 	let a_vals = triangle::<T>(rng, n, triangular);
 	let b_vals: Vec<T> = (0..n * k).map(|_| rng.scalar()).collect();
@@ -195,9 +338,18 @@ fn check<T: Scalar, B: Backend<T>>(
 			);
 		},
 	}
+	let case = TrsmCase {
+		n,
+		k,
+		triangular,
+		conj,
+		width: 1,
+	};
+	let (c, reason) = bound.c(&case);
 	let ctx = format!(
-		"{entry:?} {} {n}x{k} {triangular:?} {la:?} {lb:?} {conj:?}",
-		core::any::type_name::<T>()
+		"{entry:?} {} {n}x{k} {triangular:?} {la:?} {lb:?} {conj:?} c = {c} ({})",
+		core::any::type_name::<T>(),
+		reason.unwrap_or("the default")
 	);
 	for j in 0..k {
 		for i in 0..n {
@@ -209,6 +361,7 @@ fn check<T: Scalar, B: Backend<T>>(
 				|p| b.get(p, j),
 				b_vals[i + n * j],
 				i,
+				c,
 			);
 			assert!(
 				res <= bound,
@@ -219,6 +372,7 @@ fn check<T: Scalar, B: Backend<T>>(
 	}
 	a.assert_padding_untouched(&ctx);
 	b.assert_padding_untouched(&ctx);
+	reason
 }
 
 /// The orders and right-hand sides of [`trsm_matches_the_reference`]: empty, one, the base
@@ -255,6 +409,21 @@ fn shapes() -> Vec<(usize, usize)> {
 /// On the first element out of its bound (which a read outside the triangle causes).
 #[track_caller]
 pub fn trsm_matches_the_reference<T: Scalar, B: Backend<T>>(backend: &B) {
+	trsm_matches_the_reference_with::<T, B>(backend, &TrsmBound::default());
+}
+
+/// [`trsm_matches_the_reference`] with the margins of `bound`; prints how many cases each of its
+/// exceptions covered.
+///
+/// # Panics
+///
+/// On the first element out of its bound, or on an exception below the default margin.
+#[track_caller]
+pub fn trsm_matches_the_reference_with<T: Scalar, B: Backend<T>>(
+	backend: &B,
+	bound: &TrsmBound,
+) {
+	let mut tally = Tally::default();
 	let mut rng = Rng(0x75);
 	let conj = |t: usize| if t & 1 == 0 { Conj::No } else { Conj::Yes };
 	for (n, k) in shapes() {
@@ -262,25 +431,27 @@ pub fn trsm_matches_the_reference<T: Scalar, B: Backend<T>>(backend: &B) {
 		if cfg!(miri) {
 			for t in 0..lb.len() {
 				let lay = (la[(5 * t) % la.len()], lb[t]);
-				check(
+				tally.add(check(
 					backend,
+					bound,
 					Entry::Driver,
 					&mut rng,
 					(n, k),
 					lay,
 					TRIANGULARS[t % 4],
 					conj(t / 4),
-				);
+				));
 				if t % 4 == 0 {
-					check(
+					tally.add(check(
 						backend,
+						bound,
 						Entry::Run,
 						&mut rng,
 						(n, k),
 						lay,
 						Triangular::UnitLower,
 						conj(t / 8),
-					);
+					));
 				}
 			}
 			continue;
@@ -305,15 +476,16 @@ pub fn trsm_matches_the_reference<T: Scalar, B: Backend<T>>(backend: &B) {
 				}
 				for (entry, triangular) in runs {
 					for t in 0..2 {
-						check(
+						tally.add(check(
 							backend,
+							bound,
 							entry,
 							&mut rng,
 							(n, k),
 							(*a, *b),
 							triangular,
 							conj(t),
-						);
+						));
 					}
 				}
 			}
@@ -327,17 +499,22 @@ pub fn trsm_matches_the_reference<T: Scalar, B: Backend<T>>(backend: &B) {
 			if entry != Entry::Driver && !triangular.is_lower() {
 				continue;
 			}
-			check(
+			tally.add(check(
 				backend,
+				bound,
 				entry,
 				&mut rng,
 				(n, k),
 				((1, n as isize), aliased),
 				triangular,
 				conj(t),
-			);
+			));
 		}
 	}
+	tally.print(&format!(
+		"trsm_matches_the_reference {}",
+		core::any::type_name::<T>()
+	));
 }
 
 /// A plan of the triangular solve is a function of the call and the `ParShape`, as
@@ -510,6 +687,25 @@ pub fn trsm_is_reproducible_per_width<T: Scalar, B: Backend<T>>(backend: &B) {
 pub fn trsm_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 	backend: &B,
 ) {
+	trsm_is_within_the_bound_across_widths_with::<T, B>(
+		backend,
+		&TrsmBound::default(),
+	);
+}
+
+/// [`trsm_is_within_the_bound_across_widths`] with the margins of `bound`; prints how many cases
+/// each of its exceptions covered.
+///
+/// # Panics
+///
+/// On the first element out of its bound, or on an exception below the default margin.
+#[cfg(feature = "threadteam")]
+#[track_caller]
+pub fn trsm_is_within_the_bound_across_widths_with<T: Scalar, B: Backend<T>>(
+	backend: &B,
+	bound: &TrsmBound,
+) {
+	let mut tally = Tally::default();
 	let mut rng = Rng(53);
 	let name = core::any::type_name::<T>();
 	for (s, (n, k)) in trsm_team_shapes().into_iter().enumerate() {
@@ -520,6 +716,14 @@ pub fn trsm_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 		for width in 1..=8 {
 			for stacked in [false, true] {
 				let got = team_trsm(backend, &a, &b, width, stacked, aliased);
+				let (c, reason) = bound.c(&TrsmCase {
+					n,
+					k,
+					triangular: Triangular::Lower,
+					conj: Conj::Yes,
+					width,
+				});
+				tally.add(reason);
 				let mut differ = 0usize;
 				for j in 0..k {
 					for i in 0..n {
@@ -531,11 +735,13 @@ pub fn trsm_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 							|p| got[(p, j)],
 							b[(i, j)],
 							i,
+							c,
 						);
 						assert!(
 							res <= bound,
-							"{name} {n}x{k} width {width} stacked {stacked} ({i}, {j}): {res} > \
-							 {bound}"
+							"{name} {n}x{k} width {width} stacked {stacked} c = {c} ({}) ({i}, \
+							 {j}): {res} > {bound}",
+							reason.unwrap_or("the default")
 						);
 						differ += usize::from(got[(i, j)] != seq[(i, j)]);
 					}
@@ -549,6 +755,7 @@ pub fn trsm_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 			}
 		}
 	}
+	tally.print(&format!("trsm_is_within_the_bound_across_widths {name}"));
 }
 
 /// Validation before writing (§5.4), as [`super::gemm_run_checks_its_inputs`] checks for the

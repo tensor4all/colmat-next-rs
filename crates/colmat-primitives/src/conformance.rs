@@ -62,9 +62,14 @@
 //! - **The residual, not a reference solution**, since the error of a solution grows with the
 //!   triangle's condition: every element of `op(A)·X̂ - B` must be within
 //!   `c·ε·(|op(A)|·|X̂| + |B|)`, the componentwise residual bound of substitution (Higham, ibid.,
-//!   Theorem 8.5: `γ_n·|T|·|x̂|`). `c = 2·(n + 2)`, a margin chosen in this trial for the
-//!   rounding of the reciprocals of the diagonal and the blocking of the recursion; doubled when
-//!   `ε` is that of `f64` (the residual is summed in `f64`), and again for a complex scalar.
+//!   Theorem 8.5: `γ_n·|T|·|x̂|`); doubled when `ε` is that of `f64` (the residual is summed in
+//!   `f64`), and again for a complex scalar.
+//! - **The margin `c` is a value per case** ([`TrsmBound`]). By default it is `2·(n + 2)`, a
+//!   margin chosen in this trial for the rounding of the reciprocals of the diagonal and the
+//!   blocking of the recursion. A backend documented to need a larger bound on some cases
+//!   states each exception, with its reason, and passes the bound to the checks; an exception
+//!   only raises `c`, and the checks print how many cases each exception covered, so the bound
+//!   is never loosened silently (#60).
 //! - **Diagonally dominant triangles** (a diagonal of real part between 1 and 2 in modulus, the
 //!   other entries of the triangle within `1/n`), so that the solutions stay of the size of `B`
 //!   on every scalar and order the suite takes.
@@ -831,6 +836,18 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 /// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`). A module
 /// may not be named after a primitive type (`f64`), which it would shadow.
 ///
+/// A backend with documented exceptions to the residual bound of the triangular solve passes
+/// them as a [`TrsmBound`](crate::conformance::TrsmBound), an expression evaluated in each test
+/// that takes it:
+///
+/// ```ignore
+/// colmat_primitives::backend_conformance_tests!(
+///     MyBackend::new();
+///     trsm_bound: my_crate::documented_trsm_bound();
+///     on_f64: f64, on_c64: c64
+/// );
+/// ```
+///
 /// Without `colmat-primitives`'s feature `threadteam`, the checks that need a team are not
 /// written, and the others check `Par::Seq` only. Under Miri, where threadteam's pool does not
 /// run, the checks that need a team are ignored, and so are the checks of validation, whose
@@ -838,7 +855,7 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 #[cfg(feature = "threadteam")]
 #[macro_export]
 macro_rules! backend_conformance_tests {
-	($backend:expr; $($module:ident: $T:ty),+ $(,)?) => {
+	($backend:expr; trsm_bound: $bound:expr; $($module:ident: $T:ty),+ $(,)?) => {
 		$(
 			mod $module {
 				#[allow(unused_imports)]
@@ -867,7 +884,9 @@ macro_rules! backend_conformance_tests {
 				}
 				#[test]
 				fn trsm_matches_the_reference() {
-					$crate::conformance::trsm_matches_the_reference::<Scalar, _>(&$backend);
+					$crate::conformance::trsm_matches_the_reference_with::<Scalar, _>(
+						&$backend, &$bound,
+					);
 				}
 				#[test]
 				fn trsm_plan_is_a_function_of_its_inputs() {
@@ -922,12 +941,20 @@ macro_rules! backend_conformance_tests {
 				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn trsm_is_within_the_bound_across_widths() {
-					$crate::conformance::trsm_is_within_the_bound_across_widths::<Scalar, _>(
-						&$backend,
-					);
+					$crate::conformance::trsm_is_within_the_bound_across_widths_with::<
+						Scalar,
+						_,
+					>(&$backend, &$bound);
 				}
 			}
 		)+
+	};
+	($backend:expr; $($module:ident: $T:ty),+ $(,)?) => {
+		$crate::backend_conformance_tests!(
+			$backend;
+			trsm_bound: $crate::conformance::TrsmBound::default();
+			$($module: $T),+
+		);
 	};
 }
 
@@ -943,6 +970,18 @@ macro_rules! backend_conformance_tests {
 /// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`). A module
 /// may not be named after a primitive type (`f64`), which it would shadow.
 ///
+/// A backend with documented exceptions to the residual bound of the triangular solve passes
+/// them as a [`TrsmBound`](crate::conformance::TrsmBound), an expression evaluated in each test
+/// that takes it:
+///
+/// ```ignore
+/// colmat_primitives::backend_conformance_tests!(
+///     MyBackend::new();
+///     trsm_bound: my_crate::documented_trsm_bound();
+///     on_f64: f64, on_c64: c64
+/// );
+/// ```
+///
 /// Without `colmat-primitives`'s feature `threadteam`, the checks that need a team are not
 /// written, and the others check `Par::Seq` only. Under Miri, where threadteam's pool does not
 /// run, the checks that need a team are ignored, and so are the checks of validation, whose
@@ -950,7 +989,7 @@ macro_rules! backend_conformance_tests {
 #[cfg(not(feature = "threadteam"))]
 #[macro_export]
 macro_rules! backend_conformance_tests {
-	($backend:expr; $($module:ident: $T:ty),+ $(,)?) => {
+	($backend:expr; trsm_bound: $bound:expr; $($module:ident: $T:ty),+ $(,)?) => {
 		$(
 			mod $module {
 				#[allow(unused_imports)]
@@ -979,7 +1018,9 @@ macro_rules! backend_conformance_tests {
 				}
 				#[test]
 				fn trsm_matches_the_reference() {
-					$crate::conformance::trsm_matches_the_reference::<Scalar, _>(&$backend);
+					$crate::conformance::trsm_matches_the_reference_with::<Scalar, _>(
+						&$backend, &$bound,
+					);
 				}
 				#[test]
 				fn trsm_plan_is_a_function_of_its_inputs() {
@@ -1004,5 +1045,12 @@ macro_rules! backend_conformance_tests {
 				}
 			}
 		)+
+	};
+	($backend:expr; $($module:ident: $T:ty),+ $(,)?) => {
+		$crate::backend_conformance_tests!(
+			$backend;
+			trsm_bound: $crate::conformance::TrsmBound::default();
+			$($module: $T),+
+		);
 	};
 }
