@@ -10,6 +10,7 @@
 use colmat_core::layout::copy_across_layouts;
 use colmat_core::linalg::gemmt::{Triangle, gemmt_scratch, gemmt_with_scratch};
 use colmat_core::linalg::matmul::{matmul_scratch, matmul_with_scratch};
+use colmat_core::linalg::trsm::{Triangular, trsm_scratch, trsm_with_scratch};
 use colmat_core::perm::{
 	Perm, permute_cols_in_place, permute_rows_in_place,
 	permute_rows_in_place_scratch,
@@ -288,6 +289,51 @@ fn check_native_gemmt(mut par: Par<'_>) {
 	}
 }
 
+fn check_native_trsm(mut par: Par<'_>) {
+	let degree = par.degree();
+	// a solve the recursion cuts, one whose columns are 4 KiB apart (staged), one with many
+	// right-hand sides (the column split) and one of an order above 128
+	let shapes = [
+		(40usize, 30usize, 40usize),
+		(40, 30, 512),
+		(100, 600, 100),
+		(300, 80, 300),
+	];
+	for (n, k, ld) in shapes {
+		let a = Mat::from_fn(n, n, |i, j| {
+			if i == j {
+				2.0
+			} else {
+				(i + 3 * j) as f64 / (4 * n * n) as f64
+			}
+		});
+		let mut b = Mat::from_fn(ld, k, |i, j| (i + 2 * j) as f64);
+		for triangular in [Triangular::Lower, Triangular::UnitUpper] {
+			let mut buf = MemBuffer::new(trsm_scratch::<f64>(
+				triangular,
+				n,
+				k,
+				(1, ld as isize),
+				par.shape(),
+			));
+			let n_alloc = allocations(|| {
+				trsm_with_scratch(
+					a.as_ref(),
+					triangular,
+					Conj::No,
+					b.as_mut().subrows_mut(0, n),
+					par.reborrow(),
+					MemStack::new(&mut buf),
+				)
+			});
+			assert_eq!(
+				n_alloc, 0,
+				"native trsm f64 {n}x{k} (ld {ld}) {triangular:?} on {degree}"
+			);
+		}
+	}
+}
+
 /// Runs `f` on `Par::Seq` and on marked teams of 2 and 4, each on fresh threads (a new thread
 /// for `Seq`, a new pool for a team), so that nothing a previous check warmed up is reused.
 fn on_fresh_threads(f: fn(Par<'_>)) {
@@ -347,6 +393,11 @@ fn native_matmul_allocates_nothing_from_the_first_call() {
 #[test]
 fn native_gemmt_allocates_nothing_from_the_first_call() {
 	on_fresh_threads(check_native_gemmt);
+}
+
+#[test]
+fn native_trsm_allocates_nothing_from_the_first_call() {
+	on_fresh_threads(check_native_trsm);
 }
 
 /// Runs `f` on a team of `width` participants whose members are marked as participating.

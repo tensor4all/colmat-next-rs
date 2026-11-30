@@ -22,12 +22,13 @@
 //! - the dot product and the kernels run their arithmetic as colmat-rs does (four accumulators
 //!   for a dot product, `KC`/`NC` blocking), so their rounding is the same.
 
-use crate::backend::{Backend, Estimate, GemmCall, GemmtCall};
+use crate::backend::{Backend, Estimate, GemmCall, GemmtCall, TrsmCall};
 use crate::col::{ColMut, ColRef};
 use crate::gemmt::{RecursivePlan, recursive_scratch, run_recursive};
 use crate::mat::{AsMatMut, MatMut, MatRef};
 use crate::row::RowRef;
 use crate::split::{TilePlan, split_product};
+use crate::trsm::{SolvePlan, run_solve, solve_scratch};
 use crate::utils::bound::Dim;
 use crate::utils::simd::{SimdCtx, SimdOps, dispatch};
 use crate::utils::thread::Producer;
@@ -800,6 +801,41 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 			par,
 			Some(stack),
 		)
+	}
+
+	type TrsmPlan = SolvePlan;
+
+	/// The recursion of [`crate::trsm`] over this backend's product, without staging: the
+	/// generic backend is the reference, and stays on the right-hand side it is given.
+	#[inline]
+	fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> SolvePlan {
+		SolvePlan::new::<T>(call, par, generic_ns_per_mac::<T>(), false)
+	}
+
+	/// Empty apart from the depth split of a matrix-vector product of one right-hand side: the
+	/// generic product takes no scratch otherwise, and the plan does not stage.
+	fn trsm_scratch(&self, plan: &SolvePlan) -> StackReq {
+		solve_scratch::<T, _>(self, plan)
+	}
+
+	#[inline]
+	fn trsm_estimate(&self, plan: &SolvePlan) -> Estimate {
+		plan.estimate()
+	}
+
+	fn trsm_run(
+		&self,
+		plan: &SolvePlan,
+		tri: MatRef<'_, T, usize, usize>,
+		conj_tri: Conj,
+		rhs: MatMut<'_, T, usize, usize>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) {
+		plan.check(&tri, &rhs, &par);
+		#[cfg(feature = "trace-plans")]
+		crate::trace::note(crate::trace::Primitive::Trsm, plan);
+		run_solve(self, plan, tri, conj_tri, rhs, par, stack)
 	}
 }
 

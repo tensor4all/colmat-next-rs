@@ -7,10 +7,10 @@
 //! `colmat-kernels`'s `NativeBackend` implements it for `f32`, `f64`, `c32` and `c64` with the
 //! kernels colmat-rs uses. Dispatch is static: a driver is monomorphised per backend.
 //!
-//! The trait holds the matrix product (P1; design record §5) and its triangular-output variant
-//! ([`Backend::gemmt_run`], the `herk`/`syrk` update; #66). The contract of the product is what
-//! a driver may rely on whichever backend runs it, and the triangular-output product keeps it
-//! on the lower triangle:
+//! The trait holds the matrix product (P1; design record §5), its triangular-output variant
+//! ([`Backend::gemmt_run`], the `herk`/`syrk` update; #66) and the triangular solve
+//! ([`Backend::trsm_run`], #66). The contract of the product is what a driver may rely on
+//! whichever backend runs it, and the triangular-output product keeps it on the lower triangle:
 //!
 //! - `dst` is `m x n`, `lhs` is `m x k`, `rhs` is `k x n`, with any strides; `dst` does not alias
 //!   `lhs` or `rhs` (the borrows guarantee it);
@@ -101,6 +101,52 @@ impl GemmtCall {
 	}
 }
 
+/// The call a triangular-solve plan is made for: `op(A)·X = B` solved in place for `n x k`
+/// `B`, with `A` lower triangular of order `n`, its diagonal taken as ones when `unit`, and the
+/// strides of `B` (the right-hand side).
+///
+/// A backend solves with a lower triangle only; the driver ([`crate::trsm`]) reaches an upper
+/// one by reversing the rows and columns of `A` and the rows of `B`. The strides are in the call
+/// because a plan may choose by them: `NativeBackend` stages a right-hand side whose column
+/// stride crowds one L1 set into a buffer of another stride (`kernel-selection.md` §12 row 16,
+/// "the trsm plan chooses how the right-hand side is staged", §7). Built with
+/// [`TrsmCall::new`], since fields may be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrsmCall {
+	/// The order of `A` and the rows of `B`.
+	pub n: usize,
+	/// The columns of `B`: the number of right-hand sides.
+	pub k: usize,
+	/// Whether the diagonal of `A` is taken as ones (and not read).
+	pub unit: bool,
+	/// The row stride of `B`.
+	pub rhs_row_stride: isize,
+	/// The column stride of `B`.
+	pub rhs_col_stride: isize,
+}
+
+impl TrsmCall {
+	/// The call of a solve with a lower triangle of order `n` (unit diagonal when `unit`) for
+	/// `k` right-hand sides with strides `(rhs_row_stride, rhs_col_stride)`.
+	#[inline]
+	pub const fn new(
+		n: usize,
+		k: usize,
+		unit: bool,
+		rhs_row_stride: isize,
+		rhs_col_stride: isize,
+	) -> Self {
+		Self {
+			n,
+			k,
+			unit,
+			rhs_row_stride,
+			rhs_col_stride,
+		}
+	}
+}
+
 /// What an estimate tells a driver: the serial time of a plan, and the width it runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -123,7 +169,8 @@ impl Estimate {
 /// the [module documentation](self) for the contract).
 ///
 /// So far the matrix product (P1), `dst ← α·op(lhs)·op(rhs)` or `dst ← dst + α·op(lhs)·op(rhs)`,
-/// and the same product on the lower triangle of `dst` (`gemmt`).
+/// the same product on the lower triangle of `dst` (`gemmt`), and the solve with a lower
+/// triangle (`trsm`).
 pub trait Backend<T: ComplexField>: Send + Sync {
 	/// The backend's choice for one matrix product. `Eq`, so that the conformance suite can
 	/// check that a plan is a function of its inputs (#60 step 3).
@@ -273,5 +320,66 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		self.gemmt_run(
 			plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
 		)
+	}
+
+	/// The backend's choice for one triangular solve. `Eq` as [`Backend::GemmPlan`].
+	type TrsmPlan: Copy
+		+ PartialEq
+		+ Eq
+		+ core::fmt::Debug
+		+ Send
+		+ Sync
+		+ 'static;
+
+	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
+	fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> Self::TrsmPlan;
+
+	/// The scratch [`Backend::trsm_run`] needs for `plan`.
+	fn trsm_scratch(&self, plan: &Self::TrsmPlan) -> StackReq;
+
+	/// The serial time and the width of `plan`, for a driver's decisions.
+	fn trsm_estimate(&self, plan: &Self::TrsmPlan) -> Estimate;
+
+	/// The solve, as `plan` says: `rhs ← op(tri)⁻¹·rhs`, with `tri` lower triangular of order
+	/// `n` and `op` the conjugation `conj_tri`; `rhs` is `n x k`. The entries of `tri` above the
+	/// diagonal are not read, nor is its diagonal for a `unit` call, which takes it as ones.
+	/// `rhs` does not alias `tri` (the borrows guarantee it). The rest of the contract is that
+	/// of [`Backend::gemm_run`]: no allocation beyond `stack`, the participants of `par` only,
+	/// and the same bits for the same plan, views and team width.
+	///
+	/// # Panics
+	///
+	/// When the views are not of `plan`'s call (its order, its right-hand sides and the strides
+	/// of `rhs`), or `par` is not of its parallelism; when `stack` cannot hold
+	/// [`Backend::trsm_scratch`] of `plan`. Each before `rhs` is written.
+	fn trsm_run(
+		&self,
+		plan: &Self::TrsmPlan,
+		tri: MatRef<'_, T, usize, usize>,
+		conj_tri: Conj,
+		rhs: MatMut<'_, T, usize, usize>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	);
+
+	/// [`Backend::trsm_run`] with working memory the backend finds itself, as
+	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
+	/// [`Backend::trsm_scratch`] (nothing when it is empty) and calls [`Backend::trsm_run`].
+	fn trsm_run_alloc(
+		&self,
+		plan: &Self::TrsmPlan,
+		tri: MatRef<'_, T, usize, usize>,
+		conj_tri: Conj,
+		rhs: MatMut<'_, T, usize, usize>,
+		par: Par<'_>,
+	) {
+		let req = self.trsm_scratch(plan);
+		let mut empty = [];
+		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
+		let stack = match &mut buf {
+			Some(buf) => MemStack::new(buf),
+			None => MemStack::new(&mut empty),
+		};
+		self.trsm_run(plan, tri, conj_tri, rhs, par, stack)
 	}
 }

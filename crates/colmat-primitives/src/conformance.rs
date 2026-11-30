@@ -55,6 +55,22 @@
 //! like the product, and doubled again for a complex scalar, whose products round each
 //! component.
 //!
+//! For the triangular solve ([`Backend::trsm_run`], #66), the same five checks (`trsm_*`), on the
+//! four triangles (lower or upper, unit or not) through the driver and on the lower ones through
+//! the backend, with a right-hand side whose columns are 4 KiB apart among the layouts.
+//!
+//! - **The residual, not a reference solution**, since the error of a solution grows with the
+//!   triangle's condition: every element of `op(A)·X̂ - B` must be within
+//!   `c·ε·(|op(A)|·|X̂| + |B|)`, the componentwise residual bound of substitution (Higham, ibid.,
+//!   Theorem 8.5: `γ_n·|T|·|x̂|`). `c = 2·(n + 2)`, a margin chosen in this trial for the
+//!   rounding of the reciprocals of the diagonal and the blocking of the recursion; doubled when
+//!   `ε` is that of `f64` (the residual is summed in `f64`), and again for a complex scalar.
+//! - **Diagonally dominant triangles** (a diagonal of real part between 1 and 2 in modulus, the
+//!   other entries of the triangle within `1/n`), so that the solutions stay of the size of `B`
+//!   on every scalar and order the suite takes.
+//! - **NaN where the solve must not read**: every entry of `A` outside the triangle, and its
+//!   diagonal for a unit solve. One read carries a NaN into `X̂` and out of the bound.
+//!
 //! The suite checks the products that the driver hands to a backend: `m`, `n` and `k` of at
 //! least 2 (the driver computes the empty, vector and rank-one cases itself). Through the driver
 //! it covers every shape.
@@ -83,7 +99,9 @@
 //! step 2) and written against the trait in #60 (step 3).
 
 mod gemmt;
+mod trsm;
 pub use gemmt::*;
+pub use trsm::*;
 
 use crate::backend::{Backend, GemmCall};
 use crate::matmul as on;
@@ -810,8 +828,8 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 /// ```
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
-/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`). A module may not be
-/// named after a primitive type (`f64`), which it would shadow.
+/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`). A module
+/// may not be named after a primitive type (`f64`), which it would shadow.
 ///
 /// Without `colmat-primitives`'s feature `threadteam`, the checks that need a team are not
 /// written, and the others check `Par::Seq` only. Under Miri, where threadteam's pool does not
@@ -848,6 +866,16 @@ macro_rules! backend_conformance_tests {
 					);
 				}
 				#[test]
+				fn trsm_matches_the_reference() {
+					$crate::conformance::trsm_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn trsm_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::trsm_plan_is_a_function_of_its_inputs::<Scalar, _>(
+						&$backend,
+					);
+				}
+				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
@@ -856,6 +884,11 @@ macro_rules! backend_conformance_tests {
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn gemmt_run_checks_its_inputs() {
 					$crate::conformance::gemmt_run_checks_its_inputs::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn trsm_run_checks_its_inputs() {
+					$crate::conformance::trsm_run_checks_its_inputs::<Scalar, _>(&$backend);
 				}
 				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
@@ -881,6 +914,18 @@ macro_rules! backend_conformance_tests {
 						&$backend,
 					);
 				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn trsm_is_reproducible_per_width() {
+					$crate::conformance::trsm_is_reproducible_per_width::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn trsm_is_within_the_bound_across_widths() {
+					$crate::conformance::trsm_is_within_the_bound_across_widths::<Scalar, _>(
+						&$backend,
+					);
+				}
 			}
 		)+
 	};
@@ -895,8 +940,8 @@ macro_rules! backend_conformance_tests {
 /// ```
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
-/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`). A module may not be
-/// named after a primitive type (`f64`), which it would shadow.
+/// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`). A module
+/// may not be named after a primitive type (`f64`), which it would shadow.
 ///
 /// Without `colmat-primitives`'s feature `threadteam`, the checks that need a team are not
 /// written, and the others check `Par::Seq` only. Under Miri, where threadteam's pool does not
@@ -933,6 +978,16 @@ macro_rules! backend_conformance_tests {
 					);
 				}
 				#[test]
+				fn trsm_matches_the_reference() {
+					$crate::conformance::trsm_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn trsm_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::trsm_plan_is_a_function_of_its_inputs::<Scalar, _>(
+						&$backend,
+					);
+				}
+				#[test]
 				#[cfg_attr(miri, ignore = "a product of order 128 is too slow under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
@@ -941,6 +996,11 @@ macro_rules! backend_conformance_tests {
 				#[cfg_attr(miri, ignore = "a product of order 128 is too slow under Miri")]
 				fn gemmt_run_checks_its_inputs() {
 					$crate::conformance::gemmt_run_checks_its_inputs::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "a solve of order 128 is too slow under Miri")]
+				fn trsm_run_checks_its_inputs() {
+					$crate::conformance::trsm_run_checks_its_inputs::<Scalar, _>(&$backend);
 				}
 			}
 		)+

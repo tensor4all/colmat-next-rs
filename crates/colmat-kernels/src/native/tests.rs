@@ -6,7 +6,7 @@
 //! layout, run-to-run reproducibility, the bound across widths, the plan, and validation before
 //! writing. What stays here is particular to this backend or to the driver: the entries' and the
 //! team path's own checks, the depth split of the matrix-vector product, the planned product
-//! against `main`'s path (#59), and the trace.
+//! against `main`'s path (#59), the staging of the triangular solve (§12 row 16), and the trace.
 //!
 //! Moved from `colmat-core`'s `linalg/matmul/tests.rs` in #60 (step 2): the products run through
 //! the driver of `colmat-primitives` on [`NativeBackend`] (the entries below), and the generic
@@ -15,13 +15,13 @@
 use super::*;
 use crate::mat::{AsMatMut, AsMatRef};
 use crate::{Mat, Shape};
-use colmat_primitives::GemmtCall;
 use colmat_primitives::conformance::{Rng, Scalar};
 #[cfg(all(feature = "threadteam", not(miri)))]
 use colmat_primitives::conformance::{abs, reference};
 use colmat_primitives::matmul as on;
 #[cfg(all(feature = "threadteam", not(miri)))]
 use colmat_primitives::{GemmCall, GenericBackend};
+use colmat_primitives::{GemmtCall, TrsmCall};
 use colmat_traits::Conjugate;
 use dyn_stack::MemBuffer;
 
@@ -918,4 +918,164 @@ fn the_trace_records_each_plan_that_ran() {
 	product(4, 4, 4, Par::Seq);
 	let ((), plans) = record(|| {});
 	assert!(plans.is_empty());
+}
+
+/// The staging of the triangular solve (`kernel-selection.md` §12 row 16, colmat-rs's
+/// `staged_solve_is_bitwise_the_in_place_one`): with a right-hand side whose columns are 4 KiB
+/// apart, the native plan stages (its scratch holds the buffer, which a plan without staging
+/// does not), and gives the same bits as the same recursion solving in place, for both
+/// diagonals and both conjugations.
+#[test]
+fn the_staged_solve_is_bitwise_the_in_place_one() {
+	use colmat_primitives::trsm::{SolvePlan, run_solve, solve_scratch};
+	fn check<T: Scalar>(n: usize, k: usize)
+	where
+		NativeBackend: Backend<T, TrsmPlan = SolvePlan>,
+	{
+		let ld = 4096 / core::mem::size_of::<T>();
+		let mut rng = Rng(61);
+		let a = Mat::<T>::from_fn(n, n, |i, j| {
+			if i == j {
+				T::from_parts(2.0, 0.5)
+			} else {
+				let x: T = rng.scalar();
+				let (re, im) = x.to_parts();
+				T::from_parts(re / n as f64, im / n as f64)
+			}
+		});
+		let b = Mat::<T>::from_fn(ld, k, |_, _| rng.scalar());
+		for unit in [false, true] {
+			for conj in [Conj::No, Conj::Yes] {
+				let call = TrsmCall::new(n, k, unit, 1, ld as isize);
+				let solve = |stage: bool| {
+					let plan =
+						SolvePlan::new::<T>(call, ParShape::Seq, 1.0, stage);
+					let req = solve_scratch::<T, _>(&NativeBackend, &plan);
+					let mut x = b.clone();
+					let mut buf = MemBuffer::new(req);
+					run_solve(
+						&NativeBackend,
+						&plan,
+						a.as_ref().as_dyn_stride(),
+						conj,
+						x.as_mut().subrows_mut(0, n).as_dyn_stride_mut(),
+						Par::Seq,
+						MemStack::new(&mut buf),
+					);
+					(x, req.unaligned_bytes_required())
+				};
+				let (staged, with) = solve(true);
+				let (in_place, without) = solve(false);
+				assert!(
+					with >= without + n * k * core::mem::size_of::<T>(),
+					"{n}x{k} unit {unit}: the staging plan holds no buffer ({with} against \
+					 {without} bytes)"
+				);
+				assert!(
+					staged == in_place,
+					"{n}x{k} unit {unit} {conj:?}: staging changed the bits"
+				);
+				let native = Backend::<T>::trsm_plan(
+					&NativeBackend,
+					call,
+					ParShape::Seq,
+				);
+				assert!(native.stages(), "the native plan does not stage");
+			}
+		}
+	}
+	check::<f64>(40, 30);
+	check::<c64>(40, 30);
+	#[cfg(not(miri))]
+	{
+		check::<f32>(128, 64);
+		check::<c32>(17, 64);
+	}
+}
+
+/// A solve large enough to pay runs on the team, through both entries: the flat split of its
+/// right-hand sides (order at most 128) and the products of an order above 128.
+#[cfg(all(feature = "threadteam", not(miri)))]
+#[test]
+fn a_large_trsm_runs_on_the_team() {
+	use crate::utils::team::{stats, with_team};
+	use colmat_primitives::trsm::{
+		Triangular, trsm_scratch, trsm_with_conj, trsm_with_scratch,
+	};
+	let mut rng = Rng(67);
+	for (n, k) in [(100, 2000), (512, 256)] {
+		let a = Mat::<f64>::from_fn(n, n, |i, j| {
+			if i == j { 2.0 } else { rng.next() / n as f64 }
+		});
+		let b = Mat::<f64>::from_fn(n, k, |_, _| rng.next());
+		for stacked in [false, true] {
+			let ran = with_team(4, |par| {
+				let mut x = b.clone();
+				let mut buf = MemBuffer::new(trsm_scratch::<f64, _>(
+					&NativeBackend,
+					Triangular::Lower,
+					n,
+					k,
+					(1, n as isize),
+					par.shape(),
+				));
+				stats::enable(true);
+				let _ = stats::take();
+				if stacked {
+					trsm_with_scratch(
+						&NativeBackend,
+						&a,
+						Triangular::Lower,
+						Conj::No,
+						&mut x,
+						par,
+						MemStack::new(&mut buf),
+					);
+				} else {
+					trsm_with_conj(
+						&NativeBackend,
+						&a,
+						Triangular::Lower,
+						Conj::No,
+						&mut x,
+						par,
+					);
+				}
+				stats::enable(false);
+				let s = stats::take();
+				s.run.iter().skip(2).sum::<usize>()
+					+ s.split.iter().skip(2).sum::<usize>()
+			});
+			assert!(
+				ran > 0,
+				"{n}x{k} stacked {stacked}: the team path did not run"
+			);
+		}
+	}
+}
+
+/// With `trace-plans`, the triangular solve records its own plan first, then the plans of the
+/// products its recursion runs.
+#[cfg(all(feature = "trace-plans", not(miri)))]
+#[test]
+fn the_trace_records_the_trsm_plan() {
+	use colmat_primitives::trace::{Primitive, record};
+	use colmat_primitives::trsm::{SolvePlan, Triangular, trsm};
+	let a = Mat::<f64>::from_fn(40, 40, |i, j| if i == j { 2.0 } else { 0.01 });
+	let mut x = Mat::<f64>::from_fn(40, 8, |i, j| (i + j) as f64);
+	let ((), plans) = record(|| {
+		trsm(&NativeBackend, &a, Triangular::UnitLower, &mut x, Par::Seq)
+	});
+	assert_eq!(plans[0].primitive(), Primitive::Trsm);
+	let plan = *plans[0].plan::<SolvePlan>().unwrap();
+	assert_eq!(
+		plan,
+		Backend::<f64>::trsm_plan(
+			&NativeBackend,
+			TrsmCall::new(40, 8, true, 1, 40),
+			ParShape::Seq
+		)
+	);
+	assert!(plans[1..].iter().all(|p| p.primitive() == Primitive::Gemm));
+	assert!(plans.len() > 1, "{plans:?}");
 }

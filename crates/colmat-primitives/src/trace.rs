@@ -42,6 +42,8 @@ pub enum Primitive {
 	Gemm,
 	/// The triangular-output product ([`Backend::gemmt_run`](crate::Backend::gemmt_run)).
 	Gemmt,
+	/// The triangular solve ([`Backend::trsm_run`](crate::Backend::trsm_run)).
+	Trsm,
 }
 
 /// A plan a backend can record: any `Debug` value with no borrows.
