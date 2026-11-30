@@ -9,6 +9,15 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `colmat-primitives` (#60): the margin `c` of the conformance suite's residual bound for the
+  triangular solve is a value per case, `conformance::TrsmBound`, instead of a constant. The
+  default stays `2·(n + 2)` for every case. A backend documented to need a larger bound on
+  some cases adds each exception with its reason (`TrsmBound::with_exception`, chosen by a
+  `TrsmCase`) and passes the bound to `trsm_matches_the_reference_with` and
+  `trsm_is_within_the_bound_across_widths_with`, or to `backend_conformance_tests!` as
+  `trsm_bound: <expr>;`. An exception can only raise `c`, and the checks print how many cases
+  each exception covered, so the bound is never loosened silently. The existing checks and the
+  macro's existing form are unchanged. `trsm_residual` (hidden) takes the margin.
 - `colmat-primitives`, `colmat-kernels`, `colmat-core` (#66; #54 stage 1, #60 step 4): the
   triangular solve (`trsm`), with which Cholesky solves its panels: `B ← op(A)⁻¹·B` in place,
   from the left, with `A` lower or upper triangular and its diagonal read or taken as ones.
