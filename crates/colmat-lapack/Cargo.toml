@@ -1,0 +1,31 @@
+[package]
+name = "colmat-lapack"
+version = "0.0.0"
+description = "LAPACK-level routines of colmat-next (trial), generic over the backend of the primitives: the Cholesky factorization so far."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+colmat-traits = { path = "../colmat-traits", default-features = false }
+colmat-base = { path = "../colmat-base", default-features = false }
+colmat-primitives = { path = "../colmat-primitives", default-features = false }
+dyn-stack.workspace = true
+equator.workspace = true
+reborrow.workspace = true
+
+[dev-dependencies]
+colmat-traits = { path = "../colmat-traits", default-features = false, features = ["std"] }
+colmat-primitives = { path = "../colmat-primitives", default-features = false, features = ["conformance"] }
+colmat-base = { path = "../colmat-base", default-features = false, features = ["test-support"] }
+
+[features]
+default = ["std", "threadteam"]
+std = ["colmat-traits/std", "colmat-base/std", "colmat-primitives/std", "dyn-stack/std"]
+# The parallel route of `colmat-base` (#20).
+threadteam = ["std", "colmat-base/threadteam", "colmat-primitives/threadteam"]
+
+[lints]
+workspace = true

@@ -1,0 +1,372 @@
+//! The checks of the Cholesky driver (#75), generic over the backend: `colmat-lapack`'s tests
+//! run them on `GenericBackend`, `colmat-core`'s on `NativeBackend` (which `colmat-lapack` does not
+//! depend on).
+#![allow(dead_code)]
+
+use colmat_base::{Mat, Par, ParShape};
+use colmat_lapack::cholesky::{
+	LltError, LltInfo, llt_in_place, llt_in_place_scratch, llt_solve_in_place,
+	llt_solve_in_place_scratch,
+};
+use colmat_primitives::Backend;
+use colmat_primitives::conformance::{
+	PotrfLeafBound, Rng, Scalar, abs, potrf_leaf_residual,
+};
+use colmat_primitives::potrf::Regularization;
+use colmat_traits::ComplexField;
+use colmat_traits::math_utils::*;
+use dyn_stack::{MemBuffer, MemStack};
+
+/// A diagonally dominant Hermitian matrix of order `n`: a real diagonal between 1 and 2, the
+/// other entries within `1/n` in each part; NaN above the diagonal, which the factorization must
+/// neither read nor write.
+pub fn hermitian<T: Scalar>(rng: &mut Rng, n: usize) -> Mat<T> {
+	let scale = 1.0 / n.max(1) as f64;
+	let mut m =
+		Mat::<T>::from_fn(n, n, |_, _| T::from_parts(f64::NAN, f64::NAN));
+	for j in 0..n {
+		for i in j..n {
+			let (re, im) = (rng.next(), rng.next());
+			m[(i, j)] = if i == j {
+				T::from_parts(1.5 + 0.5 * re, 0.0)
+			} else {
+				T::from_parts(re * scale, im * scale)
+			};
+		}
+	}
+	m
+}
+
+/// The count of a successful factorization, or its error.
+pub fn regularized(r: &Result<LltInfo, LltError>) -> Result<usize, LltError> {
+	r.map(|info| info.regularized)
+}
+
+/// `A`'s entry `(i, j)` of a matrix stored on its lower triangle.
+pub fn full<T: Scalar>(a: &Mat<T>, i: usize, j: usize) -> T {
+	if i >= j { a[(i, j)] } else { a[(j, i)].conj() }
+}
+
+/// Factors `values` (lower triangle) through a view of the given layout, on `par` of width
+/// `width`: the result and the factor, column-major.
+pub fn factor<T: Scalar, B: Backend<T>>(
+	backend: &B,
+	values: &Mat<T>,
+	row_major: bool,
+	width: usize,
+	regularization: &Regularization<T::Real>,
+) -> (Result<LltInfo, LltError>, Mat<T>) {
+	let n = values.nrows();
+	let mut cm = values.clone();
+	let mut rm = values.transpose().to_owned();
+	let run = |par: Par<'_>| {
+		let view = if row_major {
+			rm.as_mut().transpose_mut().as_dyn_stride_mut()
+		} else {
+			cm.as_mut().as_dyn_stride_mut()
+		};
+		let mut buf = MemBuffer::new(llt_in_place_scratch::<T, B>(
+			backend,
+			n,
+			(view.row_stride(), view.col_stride()),
+			par.shape(),
+		));
+		llt_in_place(
+			backend,
+			view,
+			regularization.clone(),
+			par,
+			MemStack::new(&mut buf),
+		)
+	};
+	let r = on_width(width, run);
+	let out = if row_major {
+		rm.transpose().to_owned()
+	} else {
+		cm
+	};
+	(r, out)
+}
+
+/// `f` on `Par::Seq` (width 1) or a team of `width`.
+pub fn on_width<R>(width: usize, f: impl FnOnce(Par<'_>) -> R) -> R {
+	if width == 1 {
+		return f(Par::Seq);
+	}
+	#[cfg(feature = "threadteam")]
+	{
+		colmat_base::utils::team::with_team(width, f)
+	}
+	#[cfg(not(feature = "threadteam"))]
+	{
+		unreachable!("a team of {width} without threadteam")
+	}
+}
+
+/// Checks the factor `l` of `values`: NaN still above the diagonal, and every residual of the
+/// lower triangle of `L·Lᴴ - A` within the leaf's bound, except the diagonal of the pivots in
+/// `regularized`, whose entry must be `sqrt(delta)`.
+#[track_caller]
+pub fn check_factor<T: Scalar>(
+	l: &Mat<T>,
+	values: &Mat<T>,
+	regularized: &[usize],
+	delta: f64,
+	ctx: &str,
+) {
+	let n = l.nrows();
+	let c = PotrfLeafBound::default_c(n);
+	for j in 0..n {
+		for i in 0..j {
+			let (re, im) = l[(i, j)].to_parts();
+			assert!(
+				re.is_nan() && (T::IS_REAL || im.is_nan()),
+				"{ctx}: ({i}, {j}) above the diagonal was written"
+			);
+		}
+		if regularized.contains(&j) {
+			let want = T::from_parts(delta, 0.0).to_parts().0.sqrt();
+			let (re, im) = l[(j, j)].to_parts();
+			assert!(
+				(re - want).abs() <= 4.0 * T::EPS * want && im == 0.0,
+				"{ctx}: the regularized pivot {j}: L[{j}, {j}] = {re}, not sqrt(delta)"
+			);
+		}
+		for i in j..n {
+			if i == j && regularized.contains(&j) {
+				continue;
+			}
+			let (res, bound) =
+				potrf_leaf_residual(|r, k| l[(r, k)], values[(i, j)], i, j, c);
+			assert!(
+				res <= bound,
+				"{ctx}: ({i}, {j}) residual {res:e} > {bound:e}"
+			);
+		}
+	}
+}
+
+/// The orders of the factorization checks: the leaf alone, around the leaf and block widths
+/// of both blockings (32/64 and 64/128), and several levels of the recursion.
+pub fn orders() -> Vec<usize> {
+	let mut s = vec![0, 1, 5, 31, 32, 33, 63, 64, 65, 100, 129];
+	if !cfg!(miri) {
+		s.extend([200, 257, 513]);
+	}
+	s
+}
+
+/// The factorization on `Par::Seq`, column-major and row-major, without regularization and with
+/// one that replaces nothing: within the residual bound, nothing written above the diagonal.
+#[track_caller]
+pub fn factors<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(0xc401);
+	let quiet = Regularization::new(
+		T::Real::from_f64_impl(1e-3),
+		T::Real::from_f64_impl(1e-2),
+	);
+	for n in orders() {
+		let values = hermitian::<T>(&mut rng, n);
+		for row_major in [false, true] {
+			for reg in [Regularization::default(), quiet.clone()] {
+				let (r, l) = factor(backend, &values, row_major, 1, &reg);
+				let ctx = format!("{name} {n} row-major {row_major} {reg:?}");
+				assert!(regularized(&r) == Ok(0), "{ctx}: {r:?}");
+				check_factor(&l, &values, &[], 0.0, &ctx);
+			}
+		}
+	}
+}
+
+/// On teams of 2 to 8: within the bound at every width, and the same bits twice at each width.
+#[track_caller]
+pub fn factors_on_teams<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(0xc402);
+	for n in [200usize, 513] {
+		let values = hermitian::<T>(&mut rng, n);
+		for width in 2..=8 {
+			let (r1, l1) = factor(
+				backend,
+				&values,
+				false,
+				width,
+				&Regularization::default(),
+			);
+			let (r2, l2) = factor(
+				backend,
+				&values,
+				false,
+				width,
+				&Regularization::default(),
+			);
+			let ctx = format!("{name} {n} on {width}");
+			assert!(regularized(&r1) == Ok(0), "{ctx}: {r1:?}");
+			assert!(r1 == r2, "{ctx}: {r1:?} then {r2:?}");
+			let bits = |l: &Mat<T>| -> Vec<(u64, u64)> {
+				(0..n)
+					.flat_map(|j| (j..n).map(move |i| (i, j)))
+					.map(|(i, j)| {
+						let (re, im) = l[(i, j)].to_parts();
+						(re.to_bits(), im.to_bits())
+					})
+					.collect()
+			};
+			assert!(
+				bits(&l1) == bits(&l2),
+				"{ctx}: the result changed between calls"
+			);
+			check_factor(&l1, &values, &[], 0.0, &ctx);
+		}
+	}
+}
+
+/// The regularization through the recursion (tensor4all/colmat-rs#332): `ones(n, n)` with
+/// `epsilon = 1e-3` and `delta = 1e-2` gives `n - 1` replaced pivots, `L[j, j] = sqrt(delta)`
+/// and the residual elsewhere, where colmat-rs gives non-finite entries above its leaf width;
+/// without regularization it fails at the pivot 1. A negative pivot in a later block reports its
+/// index in the whole matrix.
+#[track_caller]
+pub fn regularizes<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let reg = Regularization::new(
+		T::Real::from_f64_impl(1e-3),
+		T::Real::from_f64_impl(1e-2),
+	);
+	let ns: &[usize] = if cfg!(miri) { &[40] } else { &[40, 100, 200] };
+	let mut rng = Rng(0xc403);
+	for &n in ns {
+		for row_major in [false, true] {
+			let ctx = format!("{name} {n} row-major {row_major}");
+			let ones = Mat::<T>::from_fn(n, n, |i, j| {
+				if i >= j {
+					T::from_parts(1.0, 0.0)
+				} else {
+					T::from_parts(f64::NAN, f64::NAN)
+				}
+			});
+			let (r, l) = factor(backend, &ones, row_major, 1, &reg);
+			assert!(regularized(&r) == Ok(n - 1), "{ctx} ones: {r:?}");
+			let all: Vec<usize> = (1..n).collect();
+			check_factor(&l, &ones, &all, 1e-2, &format!("{ctx} ones"));
+			let (r, _) = factor(
+				backend,
+				&ones,
+				row_major,
+				1,
+				&Regularization::default(),
+			);
+			assert!(
+				r == Err(LltError::NonPositivePivot { index: 1 }),
+				"{ctx} ones without regularization: {r:?}"
+			);
+
+			let p = n * 7 / 10;
+			let mut values = hermitian::<T>(&mut rng, n);
+			let (re, _) = values[(p, p)].to_parts();
+			values[(p, p)] = T::from_parts(-re, 0.0);
+			let (r, _) = factor(
+				backend,
+				&values,
+				row_major,
+				1,
+				&Regularization::default(),
+			);
+			assert!(
+				r == Err(LltError::NonPositivePivot { index: p }),
+				"{ctx}: a negative pivot {p}: {r:?}"
+			);
+		}
+	}
+}
+
+/// The solve: `A·X̂ - B` within `c·ε·(|A|·|X̂| + |B|)` elementwise, with `c = 8·(n + 2)` (the
+/// factorization's and the two solves' errors on a well-conditioned `A`), doubled as the suite
+/// doubles for `f64` and for complex scalars; on `Par::Seq` and a team.
+#[track_caller]
+pub fn solves<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(0xc404);
+	let widths: &[usize] = if cfg!(feature = "threadteam") && !cfg!(miri) {
+		&[1, 4]
+	} else {
+		&[1]
+	};
+	let shapes: &[(usize, usize)] = if cfg!(miri) {
+		&[(9, 3)]
+	} else {
+		&[(9, 3), (100, 7), (257, 40)]
+	};
+	for &(n, k) in shapes {
+		let values = hermitian::<T>(&mut rng, n);
+		let (r, l) =
+			factor(backend, &values, false, 1, &Regularization::default());
+		assert!(r.is_ok());
+		let b = Mat::<T>::from_fn(n, k, |_, _| rng.scalar());
+		for &width in widths {
+			let mut x = b.clone();
+			on_width(width, |par| {
+				let mut buf =
+					MemBuffer::new(llt_solve_in_place_scratch::<T, B>(
+						backend,
+						n,
+						k,
+						(x.row_stride(), x.col_stride()),
+						par.shape(),
+					));
+				llt_solve_in_place(
+					backend,
+					l.as_ref().as_dyn_stride(),
+					x.as_mut().as_dyn_stride_mut(),
+					par,
+					MemStack::new(&mut buf),
+				)
+			});
+			let c = 8.0 * (n as f64 + 2.0);
+			for j in 0..k {
+				for i in 0..n {
+					let mut acc = (0.0, 0.0);
+					let mut mag = 0.0;
+					for p in 0..n {
+						let a = full(&values, i, p).to_parts();
+						let xp = x[(p, j)].to_parts();
+						acc.0 += a.0 * xp.0 - a.1 * xp.1;
+						acc.1 += a.0 * xp.1 + a.1 * xp.0;
+						mag += abs(a) * abs(xp);
+					}
+					let bij = b[(i, j)].to_parts();
+					let res = abs((acc.0 - bij.0, acc.1 - bij.1));
+					let mut bound = c * T::EPS * (mag + abs(bij));
+					if T::EPS == f64::EPSILON {
+						bound *= 2.0;
+					}
+					if !T::IS_REAL {
+						bound *= 2.0;
+					}
+					assert!(
+						res <= bound,
+						"{name} {n}x{k} on {width}: ({i}, {j}) residual {res:e} > {bound:e}"
+					);
+				}
+			}
+		}
+	}
+}
+
+/// The scratch query is a function of its inputs, and empty for an empty matrix.
+pub fn scratch_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
+	backend: &B,
+) {
+	for (n, s) in [(0usize, (1isize, 0isize)), (40, (1, 40)), (300, (300, 1))] {
+		let a = llt_in_place_scratch::<T, B>(backend, n, s, ParShape::Seq);
+		assert!(
+			a == llt_in_place_scratch::<T, B>(backend, n, s, ParShape::Seq)
+		);
+	}
+	assert!(
+		llt_in_place_scratch::<T, B>(backend, 0, (1, 0), ParShape::Seq)
+			.size_bytes()
+			== 0
+	);
+}

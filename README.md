@@ -23,6 +23,8 @@ No crate is published from this repository. The workspace has five crates so far
   over any backend, and the conformance suite a backend runs in its tests (#60).
 - [`colmat-kernels`](crates/colmat-kernels): the native backend of `f32`, `f64`, `c32` and `c64`
   (`nano-gemm`, `t4a-gemm`, `t4a-private-gemm-x86`; #23, #60).
+- [`colmat-lapack`](crates/colmat-lapack): the LAPACK-level routines, generic over the backend:
+  the Cholesky factorization and its solve so far (#75).
 - [`colmat-core`](crates/colmat-core): the matrix product on each scalar's default backend
   (`DefaultBackend`, proposed in this trial), re-exporting the crates below it.
 

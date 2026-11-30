@@ -1,0 +1,366 @@
+//! The Cholesky factorization `A = L·Lᴴ` of a Hermitian positive definite matrix (#75), and the
+//! solve with its factor, on any backend.
+//!
+//! # The factorization
+//!
+//! [`llt_in_place`] factors the lower triangle of an `n x n` `a` in place, with the contract of
+//! the backend's leaf ([`colmat_primitives::potrf`]): `L·Lᴴ = A + E`, with `E` diagonal and
+//! nonzero only at the pivots the dynamic regularization replaced ([`LltInfo::regularized`]), or
+//! the index of the first pivot that is not positive ([`LltError::NonPositivePivot`]). The
+//! entries above the diagonal are neither read nor written.
+//!
+//! It is colmat-rs's right-looking recursion (`cholesky_recursion_right_looking`), which
+//! colmat-rs's LLT runs (its left-looking branch is switched off, `true ||`):
+//!
+//! - an order at or below the leaf width is factored by the backend's leaf
+//!   ([`Backend::potrf_leaf_run`]), on the calling thread;
+//! - a larger one is cut into blocks of `min(n.next_power_of_two() / 2, block)` columns; for each,
+//!   in order, its diagonal block is factored by the same recursion (with that block's width as
+//!   its block), the panel below it is solved (`A10ᵀ ← conj(A00)⁻¹·A10ᵀ`, the backend's `trsm`)
+//!   and the trailing lower triangle is updated (`A11 ← A11 - A10·A10ᴴ`, the backend's `gemmt`),
+//!   both on the team of `par`.
+//!
+//! The blocking is colmat-rs's ([`LltBlocking::of`]): leaves of 32 and blocks of 64 for `f64`
+//! and `c64` (colmat-rs#192, with its measurements in `llt/factor.rs`), leaves of 64 and blocks
+//! of 128 otherwise. It is a constant of this driver (`kernel-selection.md` §11.11).
+//!
+//! # The solve
+//!
+//! [`llt_solve_in_place`] solves `A·X = B` in place with the factor: `L·Y = B`, then `Lᴴ·X = Y`,
+//! two calls of the backend's `trsm` (colmat-rs `llt::solve::solve_in_place_with_conj`).
+//!
+//! # Scratch
+//!
+//! The scratch of a call is the largest scratch of the primitives it runs, over the whole
+//! recursion. The primitives' plans see the strides (`trsm`'s right-hand side, the leaf's
+//! staging), so the queries take the strides of `a` (`kernel-selection.md` §11.10). A call
+//! allocates nothing else if the backend keeps its contract.
+//!
+//! # Provenance
+//!
+//! Ported from colmat-rs `faer/src/linalg/cholesky/ldlt/factor.rs` (`cholesky_recursion_right_looking`,
+//! `cholesky_block_left_looking`) and `faer/src/linalg/cholesky/llt/{factor,solve}.rs` at
+//! `45a5be2` (MIT, faer's notice in `LICENSE-faer`). Changed in this trial:
+//!
+//! - the leaf, the panel solve and the trailing update are the backend's primitives (#60);
+//! - the leaf sets a regularized pivot's diagonal to `sqrt(delta)` (tensor4all/colmat-rs#332), so
+//!   a regularized factorization above the leaf width no longer turns into non-finite entries;
+//! - the leaf's pivots' roots are the leaf's scratch, not a temporary of the driver;
+//! - the blocking is chosen by the size of the real type (8 bytes: `f64`, `c64`) where colmat-rs
+//!   tests for its native `f64` and `c64`; the two agree on this repository's scalars.
+
+use colmat_base::mat::{MatMut, MatRef};
+use colmat_base::{Accum, Conj, Par, ParShape};
+use colmat_primitives::backend::{Backend, GemmtCall, PotrfLeafCall, TrsmCall};
+use colmat_primitives::gemmt::gemmt_scratch;
+use colmat_primitives::potrf::{NonPositivePivot, Regularization};
+use colmat_primitives::trsm::{Triangular, trsm_scratch, trsm_with_scratch};
+use colmat_traits::ComplexField;
+use colmat_traits::math_utils::*;
+use dyn_stack::{MemStack, StackReq};
+use reborrow::*;
+
+pub use colmat_primitives::potrf::Regularization as LltRegularization;
+
+/// What a successful factorization reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LltInfo {
+	/// The number of pivots the regularization replaced.
+	pub regularized: usize,
+}
+
+/// Why a factorization failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LltError {
+	/// The pivot `index` (from 0, in the whole matrix) is not positive (see
+	/// [`colmat_primitives::potrf`]).
+	NonPositivePivot {
+		/// Its index.
+		index: usize,
+	},
+}
+
+impl core::fmt::Display for LltError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NonPositivePivot { index } => {
+				write!(f, "the pivot {index} is not positive")
+			},
+		}
+	}
+}
+
+impl core::error::Error for LltError {}
+
+/// The blocking of the recursion: the widest order the leaf takes, and the widest block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LltBlocking {
+	/// An order at or below it is factored by the leaf.
+	pub leaf: usize,
+	/// The widest block of a level of the recursion.
+	pub block: usize,
+}
+
+impl LltBlocking {
+	/// colmat-rs's blocking for `T`: leaves of 32 and blocks of 64 when the real type is 8 bytes
+	/// (`f64`, `c64`; colmat-rs#192), leaves of 64 and blocks of 128 otherwise (colmat-rs's LDLT
+	/// defaults, which its LLT keeps for the other scalars).
+	pub fn of<T: ComplexField>() -> Self {
+		if core::mem::size_of::<T::Real>() == 8 {
+			Self {
+				leaf: 32,
+				block: 64,
+			}
+		} else {
+			Self {
+				leaf: 64,
+				block: 128,
+			}
+		}
+	}
+}
+
+/// The block width of one level of the recursion over an order `n` above the leaf width, with
+/// `block` the widest (colmat-rs `cholesky_recursion_right_looking`).
+#[inline]
+fn level_block(n: usize, block: usize) -> usize {
+	Ord::min(n.next_power_of_two() / 2, block)
+}
+
+/// The scratch of [`llt_in_place`] for an `n x n` `a` with strides `(row_stride, col_stride)` on a
+/// `Par` of shape `par`, on `backend`.
+pub fn llt_in_place_scratch<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	n: usize,
+	(row_stride, col_stride): (isize, isize),
+	par: ParShape,
+) -> StackReq {
+	let blocking = LltBlocking::of::<T>();
+	node_scratch(
+		backend,
+		n,
+		blocking.block,
+		blocking.leaf,
+		(row_stride, col_stride),
+		par,
+	)
+}
+
+fn node_scratch<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	n: usize,
+	block: usize,
+	leaf: usize,
+	(rs, cs): (isize, isize),
+	par: ParShape,
+) -> StackReq {
+	if n == 0 {
+		return StackReq::EMPTY;
+	}
+	if n <= leaf {
+		let plan = backend
+			.potrf_leaf_plan(PotrfLeafCall::new(n, rs, cs), ParShape::Seq);
+		return backend.potrf_leaf_scratch(&plan);
+	}
+	let bs = level_block(n, block);
+	let mut req = StackReq::EMPTY;
+	let mut j = 0;
+	while j < n {
+		let b = Ord::min(bs, n - j);
+		let rest = n - j - b;
+		req = req.or(node_scratch(backend, b, b, leaf, (rs, cs), par));
+		// the panel solve's right-hand side is `A10ᵀ`: `b x rest`, strides swapped
+		req = req.or(trsm_scratch(
+			backend,
+			Triangular::Lower,
+			b,
+			rest,
+			(cs, rs),
+			par,
+		));
+		req = req.or(gemmt_scratch(backend, rest, b, false, par));
+		j += b;
+	}
+	req
+}
+
+/// Factors the lower triangle of the `n x n` `a` in place, `L·Lᴴ = A + E` (see the [module
+/// documentation](self)), on `backend` and the team of `par`, with all working memory taken from
+/// `stack`, which holds [`llt_in_place_scratch`] of `a`'s order and strides.
+///
+/// # Panics
+///
+/// When `a` is not square, or `stack` cannot hold the scratch; before `a` is written.
+pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	a: MatMut<'_, T, usize, usize>,
+	regularization: Regularization<T::Real>,
+	par: Par<'_>,
+	stack: &mut MemStack,
+) -> Result<LltInfo, LltError> {
+	let n = a.nrows();
+	equator::assert!(a.ncols() == n);
+	let blocking = LltBlocking::of::<T>();
+	equator::assert!(stack.can_hold(llt_in_place_scratch(
+		backend,
+		n,
+		(a.row_stride(), a.col_stride()),
+		par.shape(),
+	)));
+	node(
+		backend,
+		a,
+		blocking.block,
+		blocking.leaf,
+		&regularization,
+		par,
+		stack,
+	)
+	.map(|regularized| LltInfo { regularized })
+	.map_err(|index| LltError::NonPositivePivot { index })
+}
+
+fn node<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	a: MatMut<'_, T, usize, usize>,
+	block: usize,
+	leaf: usize,
+	regularization: &Regularization<T::Real>,
+	mut par: Par<'_>,
+	stack: &mut MemStack,
+) -> Result<usize, usize> {
+	let n = a.nrows();
+	if n == 0 {
+		return Ok(0);
+	}
+	if n <= leaf {
+		let call = PotrfLeafCall::new(n, a.row_stride(), a.col_stride());
+		let plan = backend.potrf_leaf_plan(call, ParShape::Seq);
+		return backend
+			.potrf_leaf_run(&plan, a, regularization.clone(), Par::Seq, stack)
+			.map(|info| info.regularized)
+			.map_err(|NonPositivePivot { index, .. }| index);
+	}
+	let bs = level_block(n, block);
+	let mut a = a;
+	let mut count = 0;
+	let mut j = 0;
+	while j < n {
+		let b = Ord::min(bs, n - j);
+		let (mut a00, _, mut a10, mut a11) =
+			a.rb_mut().get_mut(j.., j..).split_at_mut(b, b);
+		match node(
+			backend,
+			a00.rb_mut(),
+			b,
+			leaf,
+			regularization,
+			par.reborrow(),
+			stack,
+		) {
+			Ok(c) => count += c,
+			Err(index) => return Err(j + index),
+		}
+		let rest = n - j - b;
+		if rest > 0 {
+			// the panel: `A10ᵀ ← conj(A00)⁻¹·A10ᵀ`, the backend's solve with a lower triangle
+			let rhs = a10.rb_mut().transpose_mut();
+			let call = TrsmCall::new(
+				b,
+				rest,
+				false,
+				rhs.row_stride(),
+				rhs.col_stride(),
+			);
+			let plan = backend.trsm_plan(call, par.shape());
+			backend.trsm_run(
+				&plan,
+				a00.rb(),
+				Conj::Yes,
+				rhs,
+				par.reborrow(),
+				stack,
+			);
+			// the trailing update: `A11 ← A11 - A10·A10ᴴ` on its lower triangle
+			let plan =
+				backend.gemmt_plan(GemmtCall::new(rest, b, false), par.shape());
+			backend.gemmt_run(
+				&plan,
+				a11.rb_mut(),
+				Accum::Add,
+				a10.rb(),
+				Conj::No,
+				a10.rb().transpose(),
+				Conj::Yes,
+				&-one::<T>(),
+				par.reborrow(),
+				stack,
+			);
+		}
+		j += b;
+	}
+	Ok(count)
+}
+
+/// The scratch of [`llt_solve_in_place`] for an `n x n` factor and `n x k` right-hand sides of
+/// strides `(row_stride, col_stride)` on a `Par` of shape `par`, on `backend`.
+pub fn llt_solve_in_place_scratch<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	n: usize,
+	k: usize,
+	strides: (isize, isize),
+	par: ParShape,
+) -> StackReq {
+	trsm_scratch(backend, Triangular::Lower, n, k, strides, par)
+		.or(trsm_scratch(backend, Triangular::Upper, n, k, strides, par))
+}
+
+/// Solves `A·X = B` in place for `A = L·Lᴴ`, with `l` the factor of [`llt_in_place`] (its
+/// lower triangle; the entries above the diagonal are not read): `rhs ← (L·Lᴴ)⁻¹·rhs`, on
+/// `backend` and the team of `par`, with all working memory taken from `stack`, which holds
+/// [`llt_solve_in_place_scratch`].
+///
+/// # Panics
+///
+/// When `l` is not square or `rhs` has another number of rows, or `stack` cannot hold the
+/// scratch; before `rhs` is written.
+pub fn llt_solve_in_place<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	l: MatRef<'_, T, usize, usize>,
+	rhs: MatMut<'_, T, usize, usize>,
+	par: Par<'_>,
+	stack: &mut MemStack,
+) {
+	let n = l.nrows();
+	equator::assert!(all(l.ncols() == n, rhs.nrows() == n));
+	equator::assert!(stack.can_hold(llt_solve_in_place_scratch(
+		backend,
+		n,
+		rhs.ncols(),
+		(rhs.row_stride(), rhs.col_stride()),
+		par.shape(),
+	)));
+	let mut rhs = rhs;
+	let mut par = par;
+	trsm_with_scratch(
+		backend,
+		l,
+		Triangular::Lower,
+		Conj::No,
+		rhs.rb_mut(),
+		par.reborrow(),
+		stack,
+	);
+	trsm_with_scratch(
+		backend,
+		l.transpose(),
+		Triangular::Upper,
+		Conj::Yes,
+		rhs.rb_mut(),
+		par,
+		stack,
+	);
+}

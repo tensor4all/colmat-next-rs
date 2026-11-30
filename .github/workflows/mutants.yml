@@ -4,7 +4,7 @@ name: Mutants
 # Weekly and on demand; not a merge gate and not part of `ci-gate`.
 # - `colmat-traits`: a mutant that survives fails this run: add a test that kills it, or exclude
 #   it in `.cargo/mutants.toml` with the reason.
-# - `colmat-base`, `colmat-primitives`, `colmat-kernels` and `colmat-core`: reported, not yet
+# - `colmat-base`, `colmat-primitives`, `colmat-kernels`, `colmat-lapack` and `colmat-core`: reported, not yet
 #   required to be clean (#12): the job does not fail on surviving mutants while the view tests
 #   are being strengthened. It is sharded so that each shard fits the job timeout. Each mutant
 #   runs the tests of the whole workspace, so a mutant of `colmat-base` or `colmat-primitives` is
@@ -79,7 +79,7 @@ jobs:
           PROPTEST_RNG_SEED: "20261120"
           PROPTEST_CASES: "1024"
         run: |
-          cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-core \
+          cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core \
             --test-workspace=true --profile ci --jobs 2 --minimum-test-timeout 300 \
             --shard ${{ matrix.shard }}/8 \
             || echo "::warning::colmat-base to colmat-core: surviving or timed-out mutants (see the artifact)"

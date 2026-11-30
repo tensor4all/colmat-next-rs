@@ -4,6 +4,7 @@ members = [
 	"crates/colmat-base",
 	"crates/colmat-primitives",
 	"crates/colmat-kernels",
+	"crates/colmat-lapack",
 	"crates/colmat-core",
 ]
 resolver = "3"

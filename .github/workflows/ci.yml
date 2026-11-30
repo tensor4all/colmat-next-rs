@@ -161,6 +161,8 @@ jobs:
           check -p colmat-primitives --no-default-features --features std
           check -p colmat-kernels --no-default-features
           check -p colmat-kernels --no-default-features --features std
+          check -p colmat-lapack --no-default-features
+          check -p colmat-lapack --no-default-features --features std
           check -p colmat-core --no-default-features
           check -p colmat-core --no-default-features --features std
       # The feature combinations the gates above do not build: no `std` (and so no team), and
@@ -174,6 +176,8 @@ jobs:
           cargo clippy -p colmat-primitives --all-targets --no-default-features --features std -- -D warnings
           cargo check -p colmat-kernels --no-default-features
           cargo clippy -p colmat-kernels --all-targets --no-default-features --features std -- -D warnings
+          cargo check -p colmat-lapack --no-default-features
+          cargo clippy -p colmat-lapack --all-targets --no-default-features --features std -- -D warnings
           cargo check -p colmat-core --no-default-features
           cargo clippy -p colmat-core --all-targets --no-default-features --features std -- -D warnings
 

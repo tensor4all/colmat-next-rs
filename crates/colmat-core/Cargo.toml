@@ -17,6 +17,11 @@ dyn-stack.workspace = true
 # The team of `tests/no_alloc.rs`; the parallel route itself is in `colmat-base`.
 threadteam = { workspace = true, optional = true }
 
+[dev-dependencies]
+# `tests/cholesky.rs`: the checks of the Cholesky driver (#75) on the native backend.
+colmat-lapack = { path = "../colmat-lapack", default-features = false, features = ["std"] }
+colmat-primitives = { path = "../colmat-primitives", default-features = false, features = ["conformance"] }
+
 [features]
 default = ["std", "threadteam", "apple-sme"]
 std = [

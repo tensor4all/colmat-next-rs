@@ -75,14 +75,14 @@ jobs:
           MIRIFLAGS: -Zmiri-disable-isolation
           PROPTEST_RNG_ALGORITHM: xs
           PROPTEST_CASES: "16"
-        run: cargo miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-core --lib
+        run: cargo miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core --lib
       # The doctests call the public entry points the way a user writes them.
       - name: Miri over the doctests
         if: ${{ hashFiles('Cargo.toml') != '' }}
         env:
           RUSTUP_TOOLCHAIN: nightly
           MIRIFLAGS: -Zmiri-disable-isolation
-        run: cargo miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-core --doc
+        run: cargo miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core --doc
 
   miri-tree-borrows:
     name: Miri, Tree Borrows (colmat-traits and the crates above)
@@ -103,8 +103,8 @@ jobs:
           PROPTEST_RNG_ALGORITHM: xs
           PROPTEST_CASES: "16"
         run: |
-          cargo miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-core --lib
-          cargo miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-core --doc
+          cargo miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core --lib
+          cargo miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core --doc
 
   # Kani proofs (#17, a trial): the index arithmetic behind colmat-base's unsafe blocks, proved for
   # every input within each harness's bound (`crates/colmat-base/src/kani_proofs.rs`). Kani does not
@@ -162,7 +162,7 @@ jobs:
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           printf -v body '%s\n\n%s\n\n%s\n' \
             "Automated post from the \`heavy-tests\` workflow (no model involved). The scheduled heavy suite failed in [run ${GITHUB_RUN_ID}](${run_url}) on \`${GITHUB_SHA:0:8}\`." \
-            "Reproduce locally: \`cargo test --workspace --profile ci -- --ignored heavy_\`; Miri (\`miri\` job, and with \`-Zmiri-tree-borrows\` added for \`miri-tree-borrows\`): \`MIRIFLAGS=-Zmiri-disable-isolation PROPTEST_RNG_ALGORITHM=xs PROPTEST_CASES=16 cargo +nightly miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-core --lib\` and the same with \`--doc\`; Kani: \`cargo kani -p colmat-base\` (kani-verifier 0.68.0)" \
+            "Reproduce locally: \`cargo test --workspace --profile ci -- --ignored heavy_\`; Miri (\`miri\` job, and with \`-Zmiri-tree-borrows\` added for \`miri-tree-borrows\`): \`MIRIFLAGS=-Zmiri-disable-isolation PROPTEST_RNG_ALGORITHM=xs PROPTEST_CASES=16 cargo +nightly miri test -p colmat-traits -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core --lib\` and the same with \`--doc\`; Kani: \`cargo kani -p colmat-base\` (kani-verifier 0.68.0)" \
             "Heavy tests run outside the push/PR pipeline on purpose. Treat this as a real regression, or as a change that pushed a test past this workflow's bound."
           number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
             --search "in:title \"$TITLE\"" --limit 20 --json number,title \
