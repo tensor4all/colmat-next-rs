@@ -10,6 +10,10 @@ name: Mutants
 #   runs the tests of the whole workspace, so a mutant of `colmat-base` or `colmat-primitives` is
 #   still checked by the product tests in `colmat-kernels`, as it was before the crates were
 #   split (#60, steps 1 and 2).
+#   The test timeout has a floor of 300 s (#68): cargo-mutants times its unmutated baseline on
+#   `colmat-base` alone (about 1 s), while each mutant runs the whole workspace (over 70 s since
+#   the conformance suites, #65 and #67), so the auto-set timeout of 20 s would record every
+#   mutant that no test catches early, surviving ones included, as a timeout.
 # The lists of results are uploaded as artifacts.
 
 on:
@@ -54,13 +58,13 @@ jobs:
           path: mutants.out
 
   mutants-core:
-    name: cargo-mutants (colmat-base to colmat-core, shard ${{ matrix.shard }}/4)
+    name: cargo-mutants (colmat-base to colmat-core, shard ${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -76,8 +80,8 @@ jobs:
           PROPTEST_CASES: "1024"
         run: |
           cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-core \
-            --test-workspace=true --profile ci --jobs 2 \
-            --shard ${{ matrix.shard }}/4 \
+            --test-workspace=true --profile ci --jobs 2 --minimum-test-timeout 300 \
+            --shard ${{ matrix.shard }}/8 \
             || echo "::warning::colmat-base to colmat-core: surviving or timed-out mutants (see the artifact)"
       - name: Upload results
         if: ${{ always() }}
