@@ -194,6 +194,11 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- `colmat-core` turns on AVX2/FMA in the SIMD layer on x86-64 (`x86-v3`, a new default feature
+  forwarding to `colmat-traits/x86-v3`, as colmat-rs has `pulp/x86-v3`). `colmat-core` takes
+  `colmat-traits` without its default features, so a build of `colmat-core` alone ran its SIMD
+  loops without AVX2; the workspace's own tests had the feature through feature unification. The
+  LLT parity check with colmat-rs found it on the x86-64 runner (#75).
 - `colmat-primitives` (#72): the plan scratch of `trsm`'s flat split of many right-hand sides
   sized each job's part for a sub-team of every width up to the region's, at every level of a
   nested split. With the fixed per-tile request of `t4a-private-gemm-x86` (about twice the L3
