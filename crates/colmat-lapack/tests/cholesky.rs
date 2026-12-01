@@ -29,6 +29,10 @@ macro_rules! on {
 				common::solves::<$T, _>(&GenericBackend);
 			}
 			#[test]
+			fn rejects_a_row_major_matrix() {
+				common::rejects_a_row_major_matrix::<$T, _>(&GenericBackend);
+			}
+			#[test]
 			fn scratch_is_a_function_of_its_inputs() {
 				common::scratch_is_a_function_of_its_inputs::<$T, _>(&GenericBackend);
 			}

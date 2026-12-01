@@ -1,0 +1,18 @@
+# The colmat-rs side of the LLT parity check (#75): see `../README.md`. Its own workspace, with its
+# own `Cargo.lock`, so that colmat-rs builds with the dependencies it ships with (this repository's
+# `[patch.crates-io]` of `t4a-gemm` does not reach it).
+[package]
+name = "llt-parity-colmat-rs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+# colmat-rs at the commit that fixed the regularized diagonal (tensor4all/colmat-rs#332, #333).
+colmat = { git = "https://github.com/tensor4all/colmat-rs", rev = "55bf149f2270cbb0434610b5b892678ae1d982ad", default-features = false, features = ["std", "threadteam"] }
+
+[profile.release]
+debug = false
+
+[workspace]

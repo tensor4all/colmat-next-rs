@@ -3,11 +3,23 @@
 //!
 //! # The factorization
 //!
-//! [`llt_in_place`] factors the lower triangle of an `n x n` `a` in place, with the contract of
-//! the backend's leaf ([`colmat_primitives::potrf`]): `L·Lᴴ = A + E`, with `E` diagonal and
-//! nonzero only at the pivots the dynamic regularization replaced ([`LltInfo::regularized`]), or
-//! the index of the first pivot that is not positive ([`LltError::NonPositivePivot`]). The
-//! entries above the diagonal are neither read nor written.
+//! [`llt_in_place`] factors the lower triangle of an `n x n` column-major `a` (row stride 1) in
+//! place, with the contract of the backend's leaf ([`colmat_primitives::potrf`]):
+//!
+//! - **On success:** the lower triangle holds `L`, with `L·Lᴴ = A + E`. `E` is real and diagonal,
+//!   and nonzero exactly at the pivots the dynamic regularization replaced, whose number is
+//!   [`LltInfo::dynamic_regularization_count`]; there `L[j, j] = sqrt(delta)`. Without
+//!   regularization, `E = 0`.
+//! - **On failure:** [`LltError::NonPositivePivot`] holds the index, in the whole matrix, of the
+//!   first pivot that is not positive (after the regularization, if on). The columns before the
+//!   start of the top-level block that holds it hold `L` (a block of the top level is
+//!   `min(n.next_power_of_two() / 2, block)` wide, see below); the rest of the lower triangle is
+//!   unspecified.
+//! - The entries above the diagonal are neither read nor written.
+//!
+//! A row-major `a` is not taken: factoring it in place would need a copy, which belongs with the
+//! owned factor of the facade (the maintainer on #75). The caller copies it into a column-major
+//! buffer.
 //!
 //! It is colmat-rs's right-looking recursion (`cholesky_recursion_right_looking`), which
 //! colmat-rs's LLT runs (its left-looking branch is switched off, `true ||`):
@@ -33,8 +45,17 @@
 //!
 //! The scratch of a call is the largest scratch of the primitives it runs, over the whole
 //! recursion. The primitives' plans see the strides (`trsm`'s right-hand side, the leaf's
-//! staging), so the queries take the strides of `a` (`kernel-selection.md` §11.10). A call
-//! allocates nothing else if the backend keeps its contract.
+//! staging), so the query takes the column stride of `a` (`kernel-selection.md` §11.10). At a
+//! level of order `m` with blocks of `bs`, the block starting at `j` (of width
+//! `b = min(bs, m - j)`, with `rest = m - j - b`) runs:
+//!
+//! - its diagonal block: the same recursion on order `b`, down to the leaf
+//!   (`PotrfLeafCall::new(b, 1, col_stride)`);
+//! - the panel solve: `trsm` with a `b x b` lower triangle and the `b x rest` right-hand side
+//!   `A10ᵀ`, of strides `(col_stride, 1)`;
+//! - the trailing update: `gemmt` of order `rest` and depth `b`.
+//!
+//! A call allocates nothing else if the backend keeps its contract.
 //!
 //! # Provenance
 //!
@@ -43,8 +64,10 @@
 //! `45a5be2` (MIT, faer's notice in `LICENSE-faer`). Changed in this trial:
 //!
 //! - the leaf, the panel solve and the trailing update are the backend's primitives (#60);
-//! - the leaf sets a regularized pivot's diagonal to `sqrt(delta)` (tensor4all/colmat-rs#332), so
-//!   a regularized factorization above the leaf width no longer turns into non-finite entries;
+//! - the leaf sets a regularized pivot's diagonal to `sqrt(delta)` (tensor4all/colmat-rs#332,
+//!   which colmat-rs fixed in `55bf149f`), so a regularized factorization above the leaf width no
+//!   longer turns into non-finite entries;
+//! - only a column-major `a` is taken (the maintainer on #75);
 //! - the leaf's pivots' roots are the leaf's scratch, not a temporary of the driver;
 //! - the blocking is chosen by the size of the real type (8 bytes: `f64`, `c64`) where colmat-rs
 //!   tests for its native `f64` and `c64`; the two agree on this repository's scalars.
@@ -66,16 +89,17 @@ pub use colmat_primitives::potrf::Regularization as LltRegularization;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LltInfo {
-	/// The number of pivots the regularization replaced.
-	pub regularized: usize,
+	/// The number of pivots the dynamic regularization replaced (colmat-rs's
+	/// `LltInfo::dynamic_regularization_count`).
+	pub dynamic_regularization_count: usize,
 }
 
 /// Why a factorization failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LltError {
-	/// The pivot `index` (from 0, in the whole matrix) is not positive (see
-	/// [`colmat_primitives::potrf`]).
+	/// The pivot `index` (from 0, in the whole matrix) is not positive (see the [module
+	/// documentation](self) for what `a` then holds).
 	NonPositivePivot {
 		/// Its index.
 		index: usize,
@@ -130,12 +154,12 @@ fn level_block(n: usize, block: usize) -> usize {
 	Ord::min(n.next_power_of_two() / 2, block)
 }
 
-/// The scratch of [`llt_in_place`] for an `n x n` `a` with strides `(row_stride, col_stride)` on a
-/// `Par` of shape `par`, on `backend`.
+/// The scratch of [`llt_in_place`] for an `n x n` column-major `a` of column stride `col_stride`
+/// on a `Par` of shape `par`, on `backend`.
 pub fn llt_in_place_scratch<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	n: usize,
-	(row_stride, col_stride): (isize, isize),
+	col_stride: isize,
 	par: ParShape,
 ) -> StackReq {
 	let blocking = LltBlocking::of::<T>();
@@ -144,7 +168,7 @@ pub fn llt_in_place_scratch<T: ComplexField, B: Backend<T>>(
 		n,
 		blocking.block,
 		blocking.leaf,
-		(row_stride, col_stride),
+		(1, col_stride),
 		par,
 	)
 }
@@ -187,13 +211,14 @@ fn node_scratch<T: ComplexField, B: Backend<T>>(
 	req
 }
 
-/// Factors the lower triangle of the `n x n` `a` in place, `L·Lᴴ = A + E` (see the [module
-/// documentation](self)), on `backend` and the team of `par`, with all working memory taken from
-/// `stack`, which holds [`llt_in_place_scratch`] of `a`'s order and strides.
+/// Factors the lower triangle of the `n x n` column-major `a` in place, `L·Lᴴ = A + E` (see the
+/// [module documentation](self)), on `backend` and the team of `par`, with all working memory
+/// taken from `stack`, which holds [`llt_in_place_scratch`] of `a`'s order and column stride.
 ///
 /// # Panics
 ///
-/// When `a` is not square, or `stack` cannot hold the scratch; before `a` is written.
+/// When `a` is not square, its row stride is not 1, or `stack` cannot hold the scratch; before
+/// `a` is written.
 pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	a: MatMut<'_, T, usize, usize>,
@@ -202,12 +227,12 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 	stack: &mut MemStack,
 ) -> Result<LltInfo, LltError> {
 	let n = a.nrows();
-	equator::assert!(a.ncols() == n);
+	equator::assert!(all(a.ncols() == n, a.row_stride() == 1));
 	let blocking = LltBlocking::of::<T>();
 	equator::assert!(stack.can_hold(llt_in_place_scratch(
 		backend,
 		n,
-		(a.row_stride(), a.col_stride()),
+		a.col_stride(),
 		par.shape(),
 	)));
 	node(
@@ -219,7 +244,9 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 		par,
 		stack,
 	)
-	.map(|regularized| LltInfo { regularized })
+	.map(|dynamic_regularization_count| LltInfo {
+		dynamic_regularization_count,
+	})
 	.map_err(|index| LltError::NonPositivePivot { index })
 }
 

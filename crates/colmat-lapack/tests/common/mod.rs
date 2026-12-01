@@ -5,8 +5,8 @@
 
 use colmat_base::{Mat, Par, ParShape};
 use colmat_lapack::cholesky::{
-	LltError, LltInfo, llt_in_place, llt_in_place_scratch, llt_solve_in_place,
-	llt_solve_in_place_scratch,
+	LltBlocking, LltError, LltInfo, llt_in_place, llt_in_place_scratch,
+	llt_solve_in_place, llt_solve_in_place_scratch,
 };
 use colmat_primitives::Backend;
 use colmat_primitives::conformance::{
@@ -39,7 +39,7 @@ pub fn hermitian<T: Scalar>(rng: &mut Rng, n: usize) -> Mat<T> {
 
 /// The count of a successful factorization, or its error.
 pub fn regularized(r: &Result<LltInfo, LltError>) -> Result<usize, LltError> {
-	r.map(|info| info.regularized)
+	r.map(|info| info.dynamic_regularization_count)
 }
 
 /// `A`'s entry `(i, j)` of a matrix stored on its lower triangle.
@@ -47,8 +47,10 @@ pub fn full<T: Scalar>(a: &Mat<T>, i: usize, j: usize) -> T {
 	if i >= j { a[(i, j)] } else { a[(j, i)].conj() }
 }
 
-/// Factors `values` (lower triangle) through a view of the given layout, on `par` of width
-/// `width`: the result and the factor, column-major.
+/// Factors `values` (lower triangle) on `par` of width `width`: the result and the factor,
+/// column-major. With `row_major`, `values` is first stored row-major and, since the driver takes
+/// a column-major matrix only (#75), copied into a column-major buffer at the call site, and the
+/// factor copied back.
 pub fn factor<T: Scalar, B: Backend<T>>(
 	backend: &B,
 	values: &Mat<T>,
@@ -57,18 +59,19 @@ pub fn factor<T: Scalar, B: Backend<T>>(
 	regularization: &Regularization<T::Real>,
 ) -> (Result<LltInfo, LltError>, Mat<T>) {
 	let n = values.nrows();
-	let mut cm = values.clone();
+	// the row-major storage: `rm`'s transpose is `values`, row stride != 1
 	let mut rm = values.transpose().to_owned();
+	let mut cm = if row_major {
+		rm.transpose().to_owned()
+	} else {
+		values.clone()
+	};
 	let run = |par: Par<'_>| {
-		let view = if row_major {
-			rm.as_mut().transpose_mut().as_dyn_stride_mut()
-		} else {
-			cm.as_mut().as_dyn_stride_mut()
-		};
+		let view = cm.as_mut().as_dyn_stride_mut();
 		let mut buf = MemBuffer::new(llt_in_place_scratch::<T, B>(
 			backend,
 			n,
-			(view.row_stride(), view.col_stride()),
+			view.col_stride(),
 			par.shape(),
 		));
 		llt_in_place(
@@ -80,12 +83,17 @@ pub fn factor<T: Scalar, B: Backend<T>>(
 		)
 	};
 	let r = on_width(width, run);
-	let out = if row_major {
-		rm.transpose().to_owned()
+	if row_major {
+		rm.as_mut().transpose_mut().copy_from(cm.as_ref());
+		(r, rm.transpose().to_owned())
 	} else {
-		cm
-	};
-	(r, out)
+		(r, cm)
+	}
+}
+
+/// The width of the top-level blocks of the recursion over an order `n` above the leaf width.
+pub fn top_block<T: ComplexField>(n: usize) -> usize {
+	Ord::min(n.next_power_of_two() / 2, LltBlocking::of::<T>().block)
 }
 
 /// `f` on `Par::Seq` (width 1) or a team of `width`.
@@ -266,7 +274,7 @@ pub fn regularizes<T: Scalar, B: Backend<T>>(backend: &B) {
 			let mut values = hermitian::<T>(&mut rng, n);
 			let (re, _) = values[(p, p)].to_parts();
 			values[(p, p)] = T::from_parts(-re, 0.0);
-			let (r, _) = factor(
+			let (r, l) = factor(
 				backend,
 				&values,
 				row_major,
@@ -277,6 +285,33 @@ pub fn regularizes<T: Scalar, B: Backend<T>>(backend: &B) {
 				r == Err(LltError::NonPositivePivot { index: p }),
 				"{ctx}: a negative pivot {p}: {r:?}"
 			);
+			// the columns before the top-level block of `p` hold `L`: the bits of the factor of
+			// the matrix with the pivot left positive, which they do not depend on
+			let start = if n > LltBlocking::of::<T>().leaf {
+				p - p % top_block::<T>(n)
+			} else {
+				0
+			};
+			values[(p, p)] = T::from_parts(re, 0.0);
+			let (r, want) = factor(
+				backend,
+				&values,
+				row_major,
+				1,
+				&Regularization::default(),
+			);
+			assert!(r.is_ok(), "{ctx}: {r:?}");
+			for j in 0..start {
+				for i in j..n {
+					let (a, b) =
+						(l[(i, j)].to_parts(), want[(i, j)].to_parts());
+					assert!(
+						a.0.to_bits() == b.0.to_bits()
+							&& a.1.to_bits() == b.1.to_bits(),
+						"{ctx}: a negative pivot {p}: ({i}, {j}) is not L's"
+					);
+				}
+			}
 		}
 	}
 }
@@ -358,15 +393,50 @@ pub fn solves<T: Scalar, B: Backend<T>>(backend: &B) {
 pub fn scratch_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
 	backend: &B,
 ) {
-	for (n, s) in [(0usize, (1isize, 0isize)), (40, (1, 40)), (300, (300, 1))] {
+	for (n, s) in [(0usize, 0isize), (40, 40), (300, 300), (300, 304)] {
 		let a = llt_in_place_scratch::<T, B>(backend, n, s, ParShape::Seq);
 		assert!(
 			a == llt_in_place_scratch::<T, B>(backend, n, s, ParShape::Seq)
 		);
 	}
 	assert!(
-		llt_in_place_scratch::<T, B>(backend, 0, (1, 0), ParShape::Seq)
-			.size_bytes()
+		llt_in_place_scratch::<T, B>(backend, 0, 0, ParShape::Seq).size_bytes()
 			== 0
 	);
+}
+
+/// A row-major `a` panics before it is written (#75: column-major only).
+pub fn rejects_a_row_major_matrix<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(0xc405);
+	for n in [2usize, 40, 100] {
+		let values = hermitian::<T>(&mut rng, n);
+		let mut rm = values.transpose().to_owned();
+		let mut buf = MemBuffer::new(llt_in_place_scratch::<T, B>(
+			backend,
+			n,
+			n as isize,
+			ParShape::Seq,
+		));
+		let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			llt_in_place(
+				backend,
+				rm.as_mut().transpose_mut().as_dyn_stride_mut(),
+				Regularization::default(),
+				Par::Seq,
+				MemStack::new(&mut buf),
+			)
+		}));
+		assert!(r.is_err(), "{name} {n}: a row-major matrix was taken");
+		for j in 0..n {
+			for i in 0..n {
+				let (a, b) = (rm[(j, i)].to_parts(), values[(i, j)].to_parts());
+				assert!(
+					a.0.to_bits() == b.0.to_bits()
+						&& a.1.to_bits() == b.1.to_bits(),
+					"{name} {n}: ({i}, {j}) was written"
+				);
+			}
+		}
+	}
 }

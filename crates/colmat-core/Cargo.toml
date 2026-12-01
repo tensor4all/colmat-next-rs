@@ -48,3 +48,8 @@ trace-plans = ["std", "colmat-primitives/trace-plans", "colmat-kernels/trace-pla
 
 [lints]
 workspace = true
+
+# The parity check of the LLT driver with colmat-rs (#75, `parity/llt`): it runs on a team.
+[[example]]
+name = "llt_parity"
+required-features = ["threadteam"]

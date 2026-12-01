@@ -181,9 +181,27 @@ jobs:
           cargo check -p colmat-core --no-default-features
           cargo clippy -p colmat-core --all-targets --no-default-features --features std -- -D warnings
 
+  # The bits of the LLT driver against colmat-rs's (#75, `parity/llt/README.md`), on x86-64.
+  parity:
+    name: parity (LLT with colmat-rs)
+    needs: rust
+    if: ${{ needs.rust.outputs.present == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            parity/llt/colmat-rs
+      - run: parity/llt/check.sh
+
   budget:
     name: budget
-    needs: [rust, fmt, clippy, test, msrv, docs, deny]
+    needs: [rust, fmt, clippy, test, msrv, docs, deny, parity]
     # The budget is for the PR pipeline; the scheduled run adds a cold macOS build and is not held to it.
     if: ${{ always() && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
@@ -215,7 +233,7 @@ jobs:
   # protection names this job instead of the individual gates. Skipped gates count as passed.
   ci-gate:
     name: ci-gate
-    needs: [rust, fmt, clippy, test, msrv, docs, deny, budget]
+    needs: [rust, fmt, clippy, test, msrv, docs, deny, parity, budget]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:

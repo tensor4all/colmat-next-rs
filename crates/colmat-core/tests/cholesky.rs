@@ -30,6 +30,10 @@ macro_rules! on {
 				common::solves::<$T, _>(&NativeBackend);
 			}
 			#[test]
+			fn rejects_a_row_major_matrix() {
+				common::rejects_a_row_major_matrix::<$T, _>(&NativeBackend);
+			}
+			#[test]
 			fn scratch_is_a_function_of_its_inputs() {
 				common::scratch_is_a_function_of_its_inputs::<$T, _>(&NativeBackend);
 			}
