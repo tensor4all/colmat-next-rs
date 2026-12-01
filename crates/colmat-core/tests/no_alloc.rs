@@ -459,6 +459,67 @@ fn native_potrf_leaf_allocates_nothing_from_the_first_call() {
 	on_fresh_threads(check_native_potrf_leaf);
 }
 
+/// The Cholesky driver of `colmat-lapack` (#75) on the native backend, with a stack of its
+/// scratch: the factorization (through the recursion) and the solve.
+fn check_native_llt(mut par: Par<'_>) {
+	use colmat_core::NativeBackend;
+	use colmat_lapack::cholesky::{
+		LltRegularization, llt_in_place, llt_in_place_scratch,
+		llt_solve_in_place, llt_solve_in_place_scratch,
+	};
+	let degree = par.degree();
+	for n in [40usize, 129, 300] {
+		let m = Mat::from_fn(n, n, |i, j| {
+			if i == j {
+				2.0
+			} else {
+				(i + 3 * j) as f64 / (4 * n * n) as f64
+			}
+		});
+		let mut l = m.clone();
+		let mut buf = MemBuffer::new(llt_in_place_scratch::<f64, _>(
+			&NativeBackend,
+			n,
+			l.col_stride(),
+			par.shape(),
+		));
+		let n_alloc = allocations(|| {
+			llt_in_place(
+				&NativeBackend,
+				l.as_mut().as_dyn_stride_mut(),
+				LltRegularization::default(),
+				par.reborrow(),
+				MemStack::new(&mut buf),
+			)
+			.unwrap();
+		});
+		assert_eq!(n_alloc, 0, "native llt f64 {n} on {degree}");
+		let mut x = Mat::from_fn(n, 7, |i, j| (i + j) as f64);
+		let mut buf = MemBuffer::new(llt_solve_in_place_scratch::<f64, _>(
+			&NativeBackend,
+			n,
+			7,
+			(1, x.col_stride()),
+			par.shape(),
+		));
+		let n_alloc = allocations(|| {
+			llt_solve_in_place(
+				&NativeBackend,
+				l.as_ref().as_dyn_stride(),
+				x.as_mut().as_dyn_stride_mut(),
+				par.reborrow(),
+				MemStack::new(&mut buf),
+			)
+		});
+		assert_eq!(n_alloc, 0, "native llt solve f64 {n} on {degree}");
+	}
+}
+
+#[test]
+fn native_llt_allocates_nothing_from_the_first_call() {
+	on_fresh_threads(check_native_llt);
+}
+
 /// Runs `f` on a team of `width` participants whose members are marked as participating.
 #[cfg(feature = "threadteam")]
 fn with_marked_team(width: usize, f: impl FnOnce(Par<'_>)) {

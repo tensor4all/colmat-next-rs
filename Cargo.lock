@@ -98,6 +98,7 @@ version = "0.0.0"
 dependencies = [
  "colmat-base",
  "colmat-kernels",
+ "colmat-lapack",
  "colmat-primitives",
  "colmat-traits",
  "dyn-stack",
@@ -118,6 +119,18 @@ dependencies = [
  "t4a-gemm",
  "t4a-gemm-common",
  "t4a-private-gemm-x86",
+]
+
+[[package]]
+name = "colmat-lapack"
+version = "0.0.0"
+dependencies = [
+ "colmat-base",
+ "colmat-primitives",
+ "colmat-traits",
+ "dyn-stack",
+ "equator 0.6.0",
+ "reborrow",
 ]
 
 [[package]]

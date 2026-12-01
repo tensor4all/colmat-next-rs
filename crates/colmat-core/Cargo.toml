@@ -17,8 +17,18 @@ dyn-stack.workspace = true
 # The team of `tests/no_alloc.rs`; the parallel route itself is in `colmat-base`.
 threadteam = { workspace = true, optional = true }
 
+[dev-dependencies]
+# `tests/cholesky.rs`: the checks of the Cholesky driver (#75) on the native backend.
+colmat-lapack = { path = "../colmat-lapack", default-features = false, features = ["std"] }
+colmat-primitives = { path = "../colmat-primitives", default-features = false, features = ["conformance"] }
+
 [features]
-default = ["std", "threadteam", "apple-sme"]
+default = ["std", "threadteam", "apple-sme", "x86-v3"]
+# AVX2/FMA in the SIMD layer (`pulp::Arch`) on x86-64, behind runtime detection, as colmat-rs has
+# it (`pulp/x86-v3`). `colmat-core` takes `colmat-traits` without its default features, so without
+# this a build of `colmat-core` alone ran its SIMD loops (the Cholesky leaf among them) without
+# AVX2 on x86-64; the LLT parity check with colmat-rs found it (#75).
+x86-v3 = ["colmat-traits/x86-v3"]
 std = [
 	"colmat-traits/std",
 	"colmat-base/std",
@@ -43,3 +53,8 @@ trace-plans = ["std", "colmat-primitives/trace-plans", "colmat-kernels/trace-pla
 
 [lints]
 workspace = true
+
+# The parity check of the LLT driver with colmat-rs (#75, `parity/llt`): it runs on a team.
+[[example]]
+name = "llt_parity"
+required-features = ["threadteam"]

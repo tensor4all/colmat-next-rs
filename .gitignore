@@ -17,3 +17,6 @@
 # cargo-mutants output
 mutants.out/
 mutants.out.old/
+
+# The parity crates have their own workspaces (parity/llt/colmat-rs)
+/parity/**/target

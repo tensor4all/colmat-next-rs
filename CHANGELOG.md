@@ -9,6 +9,23 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `colmat-lapack` (#75; #54 stage 2, #60 step 5): a new crate of LAPACK-level routines generic
+  over the backend (`kernel-selection.md` §11.3), with the Cholesky factorization:
+  `cholesky::llt_in_place` factors the lower triangle of a column-major `a` in place on any
+  `B: Backend<T>` (`L·Lᴴ = A + E` with the leaf's dynamic regularization;
+  `LltInfo { dynamic_regularization_count }` and `LltError::NonPositivePivot { index }` as in
+  colmat-rs; a row-major `a` panics, as the maintainer decided on #75), and
+  `cholesky::llt_solve_in_place` solves `A·X = B` with the factor; each has a scratch query
+  (§11.10). The factorization is colmat-rs's right-looking recursion
+  (`cholesky_recursion_right_looking`) on the backend's `potrf_leaf`, `trsm` and `gemmt`, with
+  colmat-rs's blocking as a driver constant (`LltBlocking`: leaves of 32 and blocks of 64 for
+  `f64`/`c64`, colmat-rs#192; 64 and 128 otherwise). `parity/llt` checks that the `f64` and
+  `f32` factors have the bits of colmat-rs `55bf149f` at the orders 256, 512 and 1024, on one
+  thread and a team of 4; CI runs it on x86-64 (`parity`). With the leaf's fix (#74,
+  tensor4all/colmat-rs#332), a regularized factorization above the leaf width is finite. Checked
+  on `GenericBackend` (`colmat-lapack`'s tests) and `NativeBackend` (`colmat-core`'s
+  `tests/cholesky.rs`, and `no_alloc`). CI's feature checks, the Miri job and the mutants job
+  take the crate.
 - `colmat-primitives`, `colmat-kernels` (#60 step 5; #54 stage 2): the leaf of the Cholesky
   factorization (`potrf_leaf`) as a backend primitive, which the Cholesky driver will call on
   its diagonal blocks. `Backend<T>` gains `potrf_leaf_plan(PotrfLeafCall, ParShape)`,
@@ -177,6 +194,11 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- `colmat-core` turns on AVX2/FMA in the SIMD layer on x86-64 (`x86-v3`, a new default feature
+  forwarding to `colmat-traits/x86-v3`, as colmat-rs has `pulp/x86-v3`). `colmat-core` takes
+  `colmat-traits` without its default features, so a build of `colmat-core` alone ran its SIMD
+  loops without AVX2; the workspace's own tests had the feature through feature unification. The
+  LLT parity check with colmat-rs found it on the x86-64 runner (#75).
 - `colmat-primitives` (#72): the plan scratch of `trsm`'s flat split of many right-hand sides
   sized each job's part for a sub-team of every width up to the region's, at every level of a
   nested split. With the fixed per-tile request of `t4a-private-gemm-x86` (about twice the L3
