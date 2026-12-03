@@ -20,10 +20,10 @@ num-traits.workspace = true
 proptest.workspace = true
 
 [features]
-default = ["std", "x86-v3"]
-std = ["pulp/std", "num-complex/std", "num-traits/std", "libm/arch"]
-# AVX2/FMA kernels in `pulp::Arch` on x86-64 (runtime-detected).
-x86-v3 = ["pulp/x86-v3"]
+default = ["std"]
+# `std` also turns on pulp's runtime-detected AVX2/FMA dispatch on x86-64 (`pulp/x86-v3`; a no-op
+# on other targets), so every crate that forwards its `std` here gets it (#77).
+std = ["pulp/std", "pulp/x86-v3", "num-complex/std", "num-traits/std", "libm/arch"]
 
 [lints]
 workspace = true

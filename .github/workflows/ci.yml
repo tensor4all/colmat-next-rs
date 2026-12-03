@@ -165,6 +165,19 @@ jobs:
           check -p colmat-lapack --no-default-features --features std
           check -p colmat-core --no-default-features
           check -p colmat-core --no-default-features --features std
+      # `colmat-traits/std` turns on `pulp/x86-v3` (AVX2/FMA, runtime-detected), and every crate's
+      # default features reach it through its own `std`. A crate built alone must not lose it:
+      # that ran the SIMD loops without AVX2 on x86-64 (#77).
+      - name: pulp has x86-v3 in every crate's default build
+        run: |
+          set -euo pipefail
+          for crate in colmat-traits colmat-base colmat-primitives colmat-kernels colmat-lapack colmat-core; do
+            if ! cargo tree -p "$crate" -e features --target x86_64-unknown-linux-gnu -i pulp \
+              | grep -q 'pulp feature "x86-v3"'; then
+              echo "::error::$crate with default features builds pulp without x86-v3"
+              exit 1
+            fi
+          done
       # The feature combinations the gates above do not build: no `std` (and so no team), and
       # `std` without the parallel route.
       - name: The crates above colmat-traits without std, and without threadteam
