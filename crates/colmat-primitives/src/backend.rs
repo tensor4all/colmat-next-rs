@@ -9,8 +9,9 @@
 //!
 //! The trait holds the matrix product (P1; design record §5), its triangular-output variant
 //! ([`Backend::gemmt_run`], the `herk`/`syrk` update; #66), the triangular solve
-//! ([`Backend::trsm_run`], #66) and the leaf of the Cholesky factorization
-//! ([`Backend::potrf_leaf_run`], #60 step 5). The contract of the product is what a driver may rely on
+//! ([`Backend::trsm_run`], #66), the leaf of the Cholesky factorization
+//! ([`Backend::potrf_leaf_run`], #60 step 5) and the row transpositions of the LU factorization
+//! ([`Backend::swap_rows_run`], #78). The contract of the product is what a driver may rely on
 //! whichever backend runs it, and the triangular-output product keeps it on the lower triangle:
 //!
 //! - `dst` is `m x n`, `lhs` is `m x k`, `rhs` is `k x n`, with any strides; `dst` does not alias
@@ -179,6 +180,48 @@ impl PotrfLeafCall {
 	}
 }
 
+/// The call a row-transposition plan is made for: `len` transpositions applied to an `m x n`
+/// `mat` with strides `(row_stride, col_stride)`.
+///
+/// The strides are in the call because the plan chooses its walk by them: whole rows for a
+/// row-major `mat`, a column at a time otherwise (colmat-rs `apply_transpositions`). Built with
+/// [`SwapRowsCall::new`], since fields may be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SwapRowsCall {
+	/// The rows of `mat`.
+	pub m: usize,
+	/// The columns of `mat`.
+	pub n: usize,
+	/// The number of transpositions: the length of `trans`.
+	pub len: usize,
+	/// The row stride of `mat`.
+	pub row_stride: isize,
+	/// The column stride of `mat`.
+	pub col_stride: isize,
+}
+
+impl SwapRowsCall {
+	/// The call of `len` transpositions on an `m x n` `mat` with strides
+	/// `(row_stride, col_stride)`.
+	#[inline]
+	pub const fn new(
+		m: usize,
+		n: usize,
+		len: usize,
+		row_stride: isize,
+		col_stride: isize,
+	) -> Self {
+		Self {
+			m,
+			n,
+			len,
+			row_stride,
+			col_stride,
+		}
+	}
+}
+
 /// What an estimate tells a driver: the serial time of a plan, and the width it runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -201,8 +244,9 @@ impl Estimate {
 /// the [module documentation](self) for the contract).
 ///
 /// So far the matrix product (P1), `dst ← α·op(lhs)·op(rhs)` or `dst ← dst + α·op(lhs)·op(rhs)`,
-/// the same product on the lower triangle of `dst` (`gemmt`), and the solve with a lower
-/// triangle (`trsm`).
+/// the same product on the lower triangle of `dst` (`gemmt`), the solve with a lower triangle
+/// (`trsm`), the leaf of the Cholesky factorization (`potrf_leaf`) and the row transpositions of
+/// the LU factorization (`swap_rows`).
 pub trait Backend<T: ComplexField>: Send + Sync {
 	/// The backend's choice for one matrix product. `Eq`, so that the conformance suite can
 	/// check that a plan is a function of its inputs (#60 step 3).
@@ -476,5 +520,71 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 			None => MemStack::new(&mut empty),
 		};
 		self.potrf_leaf_run(plan, a, regularization, par, stack)
+	}
+
+	/// The backend's choice for one sequence of row transpositions. `Eq` as
+	/// [`Backend::GemmPlan`].
+	type SwapRowsPlan: Copy
+		+ PartialEq
+		+ Eq
+		+ core::fmt::Debug
+		+ Send
+		+ Sync
+		+ 'static;
+
+	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
+	fn swap_rows_plan(
+		&self,
+		call: SwapRowsCall,
+		par: ParShape,
+	) -> Self::SwapRowsPlan;
+
+	/// The scratch [`Backend::swap_rows_run`] needs for `plan`: empty for the backends of this
+	/// repository.
+	fn swap_rows_scratch(&self, plan: &Self::SwapRowsPlan) -> StackReq;
+
+	/// The serial time and the width of `plan`, for a driver's decisions.
+	fn swap_rows_estimate(&self, plan: &Self::SwapRowsPlan) -> Estimate;
+
+	/// The transpositions, as `plan` says: for `j` in `0..trans.len()`, in order, row `j` of
+	/// `mat` swapped with row `j + trans[j]`, on every column, the columns split over the
+	/// participants of `par`. The contract (the offsets, the bits) is in [`crate::swap`]; the
+	/// rest is that of [`Backend::gemm_run`]: no allocation beyond `stack`, the participants of
+	/// `par` only.
+	///
+	/// # Panics
+	///
+	/// When `mat` is not of `plan`'s call (its shape and its strides), `trans` is not of its
+	/// length or holds an offset `trans[j]` with `j + trans[j]` past the last row, or `par` is
+	/// not of its parallelism; when `stack` cannot hold [`Backend::swap_rows_scratch`] of
+	/// `plan`. Each before `mat` is written.
+	fn swap_rows_run(
+		&self,
+		plan: &Self::SwapRowsPlan,
+		mat: MatMut<'_, T, usize, usize>,
+		trans: &[usize],
+		par: Par<'_>,
+		stack: &mut MemStack,
+	);
+
+	/// [`Backend::swap_rows_run`] with working memory the backend finds itself, as
+	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
+	/// [`Backend::swap_rows_scratch`] (nothing when it is empty) and calls
+	/// [`Backend::swap_rows_run`].
+	fn swap_rows_run_alloc(
+		&self,
+		plan: &Self::SwapRowsPlan,
+		mat: MatMut<'_, T, usize, usize>,
+		trans: &[usize],
+		par: Par<'_>,
+	) {
+		let req = self.swap_rows_scratch(plan);
+		let mut empty = [];
+		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
+		let stack = match &mut buf {
+			Some(buf) => MemStack::new(buf),
+			None => MemStack::new(&mut empty),
+		};
+		self.swap_rows_run(plan, mat, trans, par, stack)
 	}
 }

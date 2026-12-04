@@ -5,7 +5,7 @@
 //! Step 2 of the backend boundary (#60, `docs/design/kernel-selection.md` §11.6): a backend is a
 //! value passed to the drivers, not a type the scalar names, so a third party can replace the
 //! kernels of `f64` without a scalar type of its own. The trait holds the matrix product, its
-//! triangular-output variant and the triangular solve so far (#66); level-2 and the other level-3
+//! triangular-output variant, the triangular solve (#66), the Cholesky leaf and the row transpositions (#78) so far; level-2 and the other level-3
 //! primitives join it as #54 reaches them. The native backend
 //! of `f32`, `f64`, `c32` and `c64` is in `colmat-kernels`, and the entries on each scalar's
 //! default backend are in `colmat-core`.
@@ -18,6 +18,8 @@
 //!   any backend's product;
 //! - [`potrf`]: the leaf of the Cholesky factorization: its contract, and the kernel every
 //!   backend of this repository runs;
+//! - [`swap`]: the row transpositions of the LU factorization (`swap_rows`): their contract,
+//!   and the kernel every backend of this repository runs;
 //! - [`trsm`]: the triangular solve: its driver, and the recursion over any backend's product;
 //! - `trace` (feature `trace-plans`): the plans that ran;
 //! - `conformance` (feature `conformance`): the conformance suite a backend runs in its tests.
@@ -50,11 +52,13 @@ pub mod generic;
 pub mod matmul;
 pub mod potrf;
 pub mod split;
+pub mod swap;
 #[cfg(feature = "trace-plans")]
 pub mod trace;
 pub mod trsm;
 
 pub use backend::{
-	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, TrsmCall,
+	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, SwapRowsCall,
+	TrsmCall,
 };
 pub use generic::GenericBackend;

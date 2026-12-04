@@ -459,6 +459,60 @@ fn native_potrf_leaf_allocates_nothing_from_the_first_call() {
 	on_fresh_threads(check_native_potrf_leaf);
 }
 
+/// The native row transpositions with a stack of their plan's (empty) scratch, column-major,
+/// row-major and with the rows reversed (a negative row stride), the columns split over the
+/// team.
+fn check_native_swap_rows(mut par: Par<'_>) {
+	use colmat_core::{Backend, NativeBackend, SwapRowsCall};
+	let degree = par.degree();
+	let (m, n) = (64usize, 40usize);
+	let trans: Vec<usize> = (0..m).map(|j| (7 * j + 3) % (m - j)).collect();
+	let values = Mat::from_fn(m, n, |i, j| (i + 100 * j) as f64);
+	for layout in ["column-major", "row-major", "reversed rows"] {
+		let mut a = if layout == "row-major" {
+			values.transpose().to_owned()
+		} else {
+			values.clone()
+		};
+		let view = match layout {
+			"row-major" => a.as_mut().transpose_mut().as_dyn_stride_mut(),
+			"reversed rows" => {
+				a.as_mut().reverse_rows_mut().as_dyn_stride_mut()
+			},
+			_ => a.as_mut().as_dyn_stride_mut(),
+		};
+		let call = SwapRowsCall::new(
+			m,
+			n,
+			trans.len(),
+			view.row_stride(),
+			view.col_stride(),
+		);
+		let plan =
+			Backend::<f64>::swap_rows_plan(&NativeBackend, call, par.shape());
+		let mut buf = MemBuffer::new(Backend::<f64>::swap_rows_scratch(
+			&NativeBackend,
+			&plan,
+		));
+		let n_alloc = allocations(|| {
+			Backend::<f64>::swap_rows_run(
+				&NativeBackend,
+				&plan,
+				view,
+				&trans,
+				par.reborrow(),
+				MemStack::new(&mut buf),
+			)
+		});
+		assert_eq!(n_alloc, 0, "native swap_rows f64 {layout} on {degree}");
+	}
+}
+
+#[test]
+fn native_swap_rows_allocates_nothing_from_the_first_call() {
+	on_fresh_threads(check_native_swap_rows);
+}
+
 /// The Cholesky driver of `colmat-lapack` (#75) on the native backend, with a stack of its
 /// scratch: the factorization (through the recursion) and the solve.
 fn check_native_llt(mut par: Par<'_>) {

@@ -13,9 +13,11 @@ use colmat_primitives::potrf::{
 use colmat_primitives::split::{
 	TilePlan, split_product, split_product_scratch,
 };
+use colmat_primitives::swap::{SwapPlan, run_swap};
 use colmat_primitives::trsm::{SolvePlan, run_solve, solve_scratch};
 use colmat_primitives::{
-	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, TrsmCall,
+	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, SwapRowsCall,
+	TrsmCall,
 };
 use colmat_traits::ComplexField;
 use dyn_stack::{MemStack, StackReq};
@@ -37,6 +39,8 @@ use dyn_stack::{MemStack, StackReq};
 /// - The Cholesky leaf ([`Backend::potrf_leaf_run`]) runs the kernel of
 ///   [`colmat_primitives::potrf`], colmat-rs's SIMD leaf, and its plans stage a leaf of order at
 ///   most 64 that is not column-major into a buffer of the plan's scratch (colmat-rs#192).
+/// - The row transpositions ([`Backend::swap_rows_run`]) run the kernel of
+///   [`colmat_primitives::swap`], as the generic backend does: a swap moves bits only.
 ///
 /// # Allocation
 ///
@@ -428,6 +432,47 @@ macro_rules! native {
 					plan,
 				);
 				run_leaf(plan, a, regularization, stack)
+			}
+
+			type SwapRowsPlan = SwapPlan;
+
+			/// The kernel of `colmat_primitives::swap`, as the generic backend runs it: a swap
+			/// moves bits, and colmat-rs has no other kernel for it.
+			#[inline]
+			fn swap_rows_plan(&self, call: SwapRowsCall, par: ParShape) -> SwapPlan {
+				SwapPlan::new(
+					call,
+					par,
+					colmat_base::utils::cost::rate::lu_swap().of::<$ty>(),
+				)
+			}
+
+			/// Empty: a swap moves elements in place.
+			#[inline]
+			fn swap_rows_scratch(&self, _: &SwapPlan) -> StackReq {
+				StackReq::EMPTY
+			}
+
+			#[inline]
+			fn swap_rows_estimate(&self, plan: &SwapPlan) -> Estimate {
+				plan.estimate()
+			}
+
+			fn swap_rows_run(
+				&self,
+				plan: &SwapPlan,
+				mat: MatMut<'_, $ty, usize, usize>,
+				trans: &[usize],
+				par: Par<'_>,
+				_: &mut MemStack,
+			) {
+				plan.check(&mat, trans, &par);
+				#[cfg(feature = "trace-plans")]
+				colmat_primitives::trace::note(
+					colmat_primitives::trace::Primitive::SwapRows,
+					plan,
+				);
+				run_swap(plan, mat, trans, par)
 			}
 		}
 
