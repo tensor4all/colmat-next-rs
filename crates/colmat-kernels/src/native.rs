@@ -6,6 +6,7 @@ use colmat_primitives::gemmt::{
 	RecursivePlan, recursive_scratch, run_recursive,
 };
 use colmat_primitives::generic::{generic_ns_per_mac, run_generic};
+use colmat_primitives::lu::{LuLeafPlan, lu_leaf_scratch, run_lu_leaf};
 use colmat_primitives::potrf::{
 	LeafInfo, LeafPlan, NonPositivePivot, Regularization, leaf_scratch,
 	run_leaf,
@@ -16,8 +17,8 @@ use colmat_primitives::split::{
 use colmat_primitives::swap::{SwapPlan, run_swap};
 use colmat_primitives::trsm::{SolvePlan, run_solve, solve_scratch};
 use colmat_primitives::{
-	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, SwapRowsCall,
-	TrsmCall,
+	Backend, Estimate, GemmCall, GemmtCall, LuLeafCall, PotrfLeafCall,
+	SwapRowsCall, TrsmCall,
 };
 use colmat_traits::ComplexField;
 use dyn_stack::{MemStack, StackReq};
@@ -41,6 +42,9 @@ use dyn_stack::{MemStack, StackReq};
 ///   most 64 that is not column-major into a buffer of the plan's scratch (colmat-rs#192).
 /// - The row transpositions ([`Backend::swap_rows_run`]) run the kernel of
 ///   [`colmat_primitives::swap`], as the generic backend does: a swap moves bits only.
+/// - The LU leaf ([`Backend::lu_leaf_run`]) runs colmat-rs's SIMD leaf for `f32` and `f64` on a
+///   column-major panel and the scalar leaf of [`colmat_primitives::lu`] otherwise, and its plans
+///   stage a row-major panel into a column-major buffer of the plan's scratch (#78).
 ///
 /// # Allocation
 ///
@@ -210,6 +214,7 @@ impl GemmtPlan {
 /// Products of at most this many multiply-adds run `nano-gemm` (colmat-rs's threshold).
 const NANO_GEMM_THRESHOLD: usize = 16 * 16 * 16;
 
+mod lu;
 // only the team tests compare with it
 #[cfg(all(test, feature = "threadteam", not(miri)))]
 mod main_path;
@@ -473,6 +478,53 @@ macro_rules! native {
 					plan,
 				);
 				run_swap(plan, mat, trans, par)
+			}
+
+			type LuLeafPlan = LuLeafPlan;
+
+			/// colmat-rs's leaves: the SIMD leaf for `f32` and `f64` on a column-major panel,
+			/// the scalar leaf otherwise; a row-major panel is staged into a column-major buffer
+			/// of the plan's scratch.
+			#[inline]
+			fn lu_leaf_plan(&self, call: LuLeafCall, par: ParShape) -> LuLeafPlan {
+				LuLeafPlan::new(call, par, native_ns_per_mac::<$ty>(), true)
+			}
+
+			/// The staging buffer of a row-major panel.
+			fn lu_leaf_scratch(&self, plan: &LuLeafPlan) -> StackReq {
+				lu_leaf_scratch::<$ty>(plan)
+			}
+
+			#[inline]
+			fn lu_leaf_estimate(&self, plan: &LuLeafPlan) -> Estimate {
+				plan.estimate()
+			}
+
+			fn lu_leaf_run(
+				&self,
+				plan: &LuLeafPlan,
+				a: MatMut<'_, $ty, usize, usize>,
+				start: usize,
+				end: usize,
+				trans: &mut [usize],
+				par: Par<'_>,
+				stack: &mut MemStack,
+			) -> usize {
+				plan.check(&a, start, end, trans, &par);
+				#[cfg(feature = "trace-plans")]
+				colmat_primitives::trace::note(
+					colmat_primitives::trace::Primitive::LuLeaf,
+					plan,
+				);
+				run_lu_leaf(
+					plan,
+					a,
+					start,
+					end,
+					trans,
+					stack,
+					<$ty as lu::ColMajorLeaf>::col_major_leaf,
+				)
 			}
 		}
 

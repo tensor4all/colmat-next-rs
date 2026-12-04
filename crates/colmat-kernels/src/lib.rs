@@ -31,6 +31,10 @@
 //! [`SwapPlan`](colmat_primitives::swap::SwapPlan), and both backends run the same kernel (a swap
 //! moves bits only).
 //!
+//! The LU leaf (#78) runs on [`LuLeafPlan`](colmat_primitives::lu::LuLeafPlan), made to stage
+//! a row-major panel; its column-major kernel is colmat-rs's SIMD leaf for `f32` and `f64` and
+//! the scalar leaf of [`colmat_primitives::lu`] for `c32` and `c64` (`native/lu.rs`).
+//!
 //! # Provenance
 //!
 //! The kernel calls are ported from colmat-rs at `71337cdc` (`faer/src/linalg/matmul/mod.rs`;

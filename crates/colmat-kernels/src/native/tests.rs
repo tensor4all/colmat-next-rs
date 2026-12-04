@@ -1205,3 +1205,83 @@ fn the_trace_records_the_potrf_leaf_plan() {
 		)
 	);
 }
+
+/// The LU leaf (#78): `NativeBackend`'s leaf (colmat-rs's SIMD leaf for `f32` and `f64`, the
+/// staged panel for a row-major `a`) and `GenericBackend`'s scalar leaf give the same `trans` and
+/// the same bits, so the update is the same fused multiply-add on both.
+fn lu_leaf_is_the_generic_leaf<T: Scalar>()
+where
+	NativeBackend: Backend<T>,
+{
+	use colmat_primitives::GenericBackend;
+	use colmat_primitives::lu::lu_leaf;
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(97);
+	let shapes: &[(usize, usize, usize, usize)] = if cfg!(miri) {
+		&[(13, 6, 1, 5)]
+	} else {
+		&[(13, 6, 1, 5), (64, 16, 0, 16), (257, 21, 5, 21)]
+	};
+	for &(m, n, start, end) in shapes {
+		let vals = Mat::<T>::from_fn(m, n, |_, _| rng.scalar());
+		for row_major in [false, true] {
+			let run = |native: bool| {
+				let mut a = if row_major {
+					vals.transpose().to_owned()
+				} else {
+					vals.clone()
+				};
+				let mut trans = alloc::vec![0usize; end - start];
+				{
+					let view = if row_major {
+						a.as_mut().transpose_mut().as_dyn_stride_mut()
+					} else {
+						a.as_mut().as_dyn_stride_mut()
+					};
+					if native {
+						lu_leaf(&NativeBackend, view, start, end, &mut trans);
+					} else {
+						lu_leaf(&GenericBackend, view, start, end, &mut trans);
+					}
+				}
+				let a = if row_major {
+					a.transpose().to_owned()
+				} else {
+					a
+				};
+				let bits: alloc::vec::Vec<(u64, u64)> = (0..n)
+					.flat_map(|j| (0..m).map(move |i| (i, j)))
+					.map(|(i, j)| {
+						let (re, im) = a[(i, j)].to_parts();
+						(re.to_bits(), im.to_bits())
+					})
+					.collect();
+				(trans, bits)
+			};
+			assert!(
+				run(true) == run(false),
+				"{name} {m}x{n} panel {start}..{end} row-major {row_major}: the native leaf differs from the generic one"
+			);
+		}
+	}
+}
+
+#[test]
+fn lu_leaf_is_the_generic_leaf_f64() {
+	lu_leaf_is_the_generic_leaf::<f64>();
+}
+
+#[test]
+fn lu_leaf_is_the_generic_leaf_f32() {
+	lu_leaf_is_the_generic_leaf::<f32>();
+}
+
+#[test]
+fn lu_leaf_is_the_generic_leaf_c64() {
+	lu_leaf_is_the_generic_leaf::<c64>();
+}
+
+#[test]
+fn lu_leaf_is_the_generic_leaf_c32() {
+	lu_leaf_is_the_generic_leaf::<c32>();
+}

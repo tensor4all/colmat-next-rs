@@ -106,6 +106,21 @@
 //! - **the plan** as a function of its inputs (a width between 1 and the degree), and
 //!   **validation before writing**, an offset past the last row included.
 //!
+//! For the LU leaf ([`Backend::lu_leaf_run`], #78), five checks (`lu_leaf_*`):
+//!
+//! - **the result** ([`lu_leaf_matches_the_reference`]): panels of 1 to 16 columns and 1 to 300
+//!   rows, alone or with columns on either side, on the 16 layouts and through the three
+//!   entries. `P·A = L·U` within `c·ε·(|L|·|U|)` elementwise (Higham, ibid., Theorem 9.3:
+//!   `γ_w·|L̂|·|Û|`), with `c = 2·(w + 2)` and the doubling of the other checks; the columns
+//!   outside the panel are swapped exactly as `trans` says; the count is the number of nonzero
+//!   offsets; and every layout and entry gives the column-major run's `trans` and bits;
+//! - **the pivot rules** ([`lu_leaf_pivots`]): ties choose the first row, in every lane position
+//!   of the widest registers, with sign and real/imaginary mixes, in a leaf's first search and
+//!   in the search fused with the update; a NaN is never a pivot; a zero column gives offset 0
+//!   and stays unscaled; a subnormal pivot gives exact quotients;
+//! - **run-to-run reproducibility**, **the plan** as a function of its inputs (width 1), and
+//!   **validation before writing**, a staged run included.
+//!
 //! The suite checks the products that the driver hands to a backend: `m`, `n` and `k` of at
 //! least 2 (the driver computes the empty, vector and rank-one cases itself). Through the driver
 //! it covers every shape.
@@ -116,7 +131,6 @@
 //!   not detected.
 //! - **Allocating nothing beyond the planned scratch**: that needs a counting global allocator in
 //!   the test binary. `colmat-core`'s `tests/no_alloc.rs` does it for the default backends.
-//! - **Pivot tie-breaking**: no primitive with a pivot search is in the trait yet (#60 step 4).
 //!
 //! # Under Miri
 //!
@@ -134,10 +148,12 @@
 //! step 2) and written against the trait in #60 (step 3).
 
 mod gemmt;
+mod lu;
 mod potrf;
 mod swap;
 mod trsm;
 pub use gemmt::*;
+pub use lu::*;
 pub use potrf::*;
 pub use swap::*;
 pub use trsm::*;
@@ -868,7 +884,7 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
 /// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`,
-/// `potrf_leaf_*`, `swap_rows_*`). A module
+/// `potrf_leaf_*`, `swap_rows_*`, `lu_leaf_*`). A module
 /// may not be named after a primitive type (`f64`), which it would shadow.
 ///
 /// A backend with documented exceptions to the residual bound of the triangular solve or of the
@@ -968,6 +984,25 @@ macro_rules! backend_conformance_tests {
 					>(&$backend);
 				}
 				#[test]
+				fn lu_leaf_matches_the_reference() {
+					$crate::conformance::lu_leaf_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn lu_leaf_pivots() {
+					$crate::conformance::lu_leaf_pivots::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn lu_leaf_is_reproducible() {
+					$crate::conformance::lu_leaf_is_reproducible::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn lu_leaf_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::lu_leaf_plan_is_a_function_of_its_inputs::<
+						Scalar,
+						_,
+					>(&$backend);
+				}
+				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
@@ -993,6 +1028,11 @@ macro_rules! backend_conformance_tests {
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn swap_rows_run_checks_its_inputs() {
 					$crate::conformance::swap_rows_run_checks_its_inputs::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn lu_leaf_run_checks_its_inputs() {
+					$crate::conformance::lu_leaf_run_checks_its_inputs::<Scalar, _>(&$backend);
 				}
 				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
@@ -1077,7 +1117,7 @@ macro_rules! backend_conformance_tests {
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
 /// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`,
-/// `potrf_leaf_*`, `swap_rows_*`). A module
+/// `potrf_leaf_*`, `swap_rows_*`, `lu_leaf_*`). A module
 /// may not be named after a primitive type (`f64`), which it would shadow.
 ///
 /// A backend with documented exceptions to the residual bound of the triangular solve or of the
@@ -1177,6 +1217,25 @@ macro_rules! backend_conformance_tests {
 					>(&$backend);
 				}
 				#[test]
+				fn lu_leaf_matches_the_reference() {
+					$crate::conformance::lu_leaf_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn lu_leaf_pivots() {
+					$crate::conformance::lu_leaf_pivots::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn lu_leaf_is_reproducible() {
+					$crate::conformance::lu_leaf_is_reproducible::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn lu_leaf_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::lu_leaf_plan_is_a_function_of_its_inputs::<
+						Scalar,
+						_,
+					>(&$backend);
+				}
+				#[test]
 				#[cfg_attr(miri, ignore = "a product of order 128 is too slow under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
@@ -1200,6 +1259,10 @@ macro_rules! backend_conformance_tests {
 				#[test]
 				fn swap_rows_run_checks_its_inputs() {
 					$crate::conformance::swap_rows_run_checks_its_inputs::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn lu_leaf_run_checks_its_inputs() {
+					$crate::conformance::lu_leaf_run_checks_its_inputs::<Scalar, _>(&$backend);
 				}
 			}
 		)+
