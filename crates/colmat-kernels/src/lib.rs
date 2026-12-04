@@ -27,6 +27,10 @@
 //! [`LeafPlan`](colmat_primitives::potrf::LeafPlan), made to stage a leaf of order at most 64
 //! that is not column-major (colmat-rs#192).
 //!
+//! The row transpositions (#78) have no plan of their own here either: they are
+//! [`SwapPlan`](colmat_primitives::swap::SwapPlan), and both backends run the same kernel (a swap
+//! moves bits only).
+//!
 //! # Provenance
 //!
 //! The kernel calls are ported from colmat-rs at `71337cdc` (`faer/src/linalg/matmul/mod.rs`;

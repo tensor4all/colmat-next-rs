@@ -7,13 +7,15 @@
 use colmat_base::{Accum, Conj, MatMut, MatRef, Par, ParShape};
 use colmat_primitives::GenericBackend;
 use colmat_primitives::backend::{
-	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, TrsmCall,
+	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, SwapRowsCall,
+	TrsmCall,
 };
 use colmat_primitives::gemmt::RecursivePlan;
 use colmat_primitives::potrf::{
 	LeafInfo, LeafPlan, NonPositivePivot, Regularization,
 };
 use colmat_primitives::split::TilePlan;
+use colmat_primitives::swap::SwapPlan;
 use colmat_primitives::trsm::{
 	SolvePlan, Triangular, solve_scratch, trsm_scratch,
 };
@@ -139,6 +141,35 @@ impl Backend<f64> for TileStack {
 		_: Par<'_>,
 		_: &mut MemStack,
 	) -> Result<LeafInfo, NonPositivePivot> {
+		unreachable!("only queried")
+	}
+
+	type SwapRowsPlan = SwapPlan;
+
+	fn swap_rows_plan(&self, call: SwapRowsCall, par: ParShape) -> SwapPlan {
+		<GenericBackend as Backend<f64>>::swap_rows_plan(
+			&GenericBackend,
+			call,
+			par,
+		)
+	}
+
+	fn swap_rows_scratch(&self, _: &SwapPlan) -> StackReq {
+		unreachable!("only the solve is queried")
+	}
+
+	fn swap_rows_estimate(&self, plan: &SwapPlan) -> Estimate {
+		plan.estimate()
+	}
+
+	fn swap_rows_run(
+		&self,
+		_: &SwapPlan,
+		_: MatMut<'_, f64, usize, usize>,
+		_: &[usize],
+		_: Par<'_>,
+		_: &mut MemStack,
+	) {
 		unreachable!("only queried")
 	}
 }

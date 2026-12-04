@@ -29,7 +29,7 @@ pub use colmat_primitives::trace;
 #[doc(no_inline)]
 pub use colmat_primitives::{
 	Backend, Estimate, GemmCall, GemmtCall, GenericBackend, PotrfLeafCall,
-	TrsmCall, backend, generic, potrf, split,
+	SwapRowsCall, TrsmCall, backend, generic, potrf, split, swap,
 };
 
 #[doc(no_inline)]

@@ -47,6 +47,9 @@ pub enum Primitive {
 	/// The leaf of the Cholesky factorization
 	/// ([`Backend::potrf_leaf_run`](crate::Backend::potrf_leaf_run)).
 	PotrfLeaf,
+	/// The row transpositions of the LU factorization
+	/// ([`Backend::swap_rows_run`](crate::Backend::swap_rows_run)).
+	SwapRows,
 }
 
 /// A plan a backend can record: any `Debug` value with no borrows.

@@ -92,6 +92,20 @@
 //! - **Run-to-run reproducibility**, **the plan** as a function of its inputs (width 1), and
 //!   **validation before writing**.
 //!
+//! For the row transpositions ([`Backend::swap_rows_run`], #78), four checks (`swap_rows_*`). A
+//! swap computes nothing, so the result must be the reference, which applies the swaps one at a
+//! time, bit for bit:
+//!
+//! - **the result** ([`swap_rows_matches_the_reference`]): on the 16 layouts, with offsets of 0,
+//!   offsets to the last row and random ones, empty `trans`, one row or one column, through
+//!   [`Backend::swap_rows_run`], [`Backend::swap_rows_run_alloc`] and
+//!   [`swap_rows`](crate::swap::swap_rows); nothing outside `mat` is written;
+//! - **on teams** (`swap_rows_matches_the_reference_on_teams`, feature `threadteam`): teams of 2
+//!   to 8, column-major, row-major and strided, with fewer columns than participants among the
+//!   shapes, give the reference's bits, and so those of `Par::Seq`;
+//! - **the plan** as a function of its inputs (a width between 1 and the degree), and
+//!   **validation before writing**, an offset past the last row included.
+//!
 //! The suite checks the products that the driver hands to a backend: `m`, `n` and `k` of at
 //! least 2 (the driver computes the empty, vector and rank-one cases itself). Through the driver
 //! it covers every shape.
@@ -121,9 +135,11 @@
 
 mod gemmt;
 mod potrf;
+mod swap;
 mod trsm;
 pub use gemmt::*;
 pub use potrf::*;
+pub use swap::*;
 pub use trsm::*;
 
 use crate::backend::{Backend, GemmCall};
@@ -852,7 +868,7 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
 /// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`,
-/// `potrf_leaf_*`). A module
+/// `potrf_leaf_*`, `swap_rows_*`). A module
 /// may not be named after a primitive type (`f64`), which it would shadow.
 ///
 /// A backend with documented exceptions to the residual bound of the triangular solve or of the
@@ -941,6 +957,17 @@ macro_rules! backend_conformance_tests {
 					>(&$backend);
 				}
 				#[test]
+				fn swap_rows_matches_the_reference() {
+					$crate::conformance::swap_rows_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn swap_rows_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::swap_rows_plan_is_a_function_of_its_inputs::<
+						Scalar,
+						_,
+					>(&$backend);
+				}
+				#[test]
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
@@ -959,6 +986,18 @@ macro_rules! backend_conformance_tests {
 				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
 				fn potrf_leaf_run_checks_its_inputs() {
 					$crate::conformance::potrf_leaf_run_checks_its_inputs::<Scalar, _>(
+						&$backend,
+					);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn swap_rows_run_checks_its_inputs() {
+					$crate::conformance::swap_rows_run_checks_its_inputs::<Scalar, _>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn swap_rows_matches_the_reference_on_teams() {
+					$crate::conformance::swap_rows_matches_the_reference_on_teams::<Scalar, _>(
 						&$backend,
 					);
 				}
@@ -1038,7 +1077,7 @@ macro_rules! backend_conformance_tests {
 ///
 /// writes `mod on_f64 { #[test] fn gemm_matches_the_reference() { ... } ... }` and the same for
 /// `c64`, with one test per check of every primitive (`gemm_*`, `gemmt_*`, `trsm_*`,
-/// `potrf_leaf_*`). A module
+/// `potrf_leaf_*`, `swap_rows_*`). A module
 /// may not be named after a primitive type (`f64`), which it would shadow.
 ///
 /// A backend with documented exceptions to the residual bound of the triangular solve or of the
@@ -1127,6 +1166,17 @@ macro_rules! backend_conformance_tests {
 					>(&$backend);
 				}
 				#[test]
+				fn swap_rows_matches_the_reference() {
+					$crate::conformance::swap_rows_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn swap_rows_plan_is_a_function_of_its_inputs() {
+					$crate::conformance::swap_rows_plan_is_a_function_of_its_inputs::<
+						Scalar,
+						_,
+					>(&$backend);
+				}
+				#[test]
 				#[cfg_attr(miri, ignore = "a product of order 128 is too slow under Miri")]
 				fn gemm_run_checks_its_inputs() {
 					$crate::conformance::gemm_run_checks_its_inputs::<Scalar, _>(&$backend);
@@ -1146,6 +1196,10 @@ macro_rules! backend_conformance_tests {
 					$crate::conformance::potrf_leaf_run_checks_its_inputs::<Scalar, _>(
 						&$backend,
 					);
+				}
+				#[test]
+				fn swap_rows_run_checks_its_inputs() {
+					$crate::conformance::swap_rows_run_checks_its_inputs::<Scalar, _>(&$backend);
 				}
 			}
 		)+

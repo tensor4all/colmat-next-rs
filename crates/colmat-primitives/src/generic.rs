@@ -23,7 +23,8 @@
 //!   for a dot product, `KC`/`NC` blocking), so their rounding is the same.
 
 use crate::backend::{
-	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, TrsmCall,
+	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, SwapRowsCall,
+	TrsmCall,
 };
 use crate::col::{ColMut, ColRef};
 use crate::gemmt::{RecursivePlan, recursive_scratch, run_recursive};
@@ -34,6 +35,7 @@ use crate::potrf::{
 };
 use crate::row::RowRef;
 use crate::split::{TilePlan, split_product};
+use crate::swap::{SwapPlan, run_swap};
 use crate::trsm::{SolvePlan, run_solve, solve_scratch};
 use crate::utils::bound::Dim;
 use crate::utils::simd::{SimdCtx, SimdOps, dispatch};
@@ -875,6 +877,43 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::PotrfLeaf, plan);
 		run_leaf(plan, a, regularization, stack)
+	}
+
+	type SwapRowsPlan = SwapPlan;
+
+	/// The kernel of [`crate::swap`], at the `lu_swap` rate of `T`.
+	#[inline]
+	fn swap_rows_plan(&self, call: SwapRowsCall, par: ParShape) -> SwapPlan {
+		SwapPlan::new(
+			call,
+			par,
+			colmat_base::utils::cost::rate::lu_swap().of::<T>(),
+		)
+	}
+
+	/// Empty: a swap moves elements in place.
+	#[inline]
+	fn swap_rows_scratch(&self, _: &SwapPlan) -> StackReq {
+		StackReq::EMPTY
+	}
+
+	#[inline]
+	fn swap_rows_estimate(&self, plan: &SwapPlan) -> Estimate {
+		plan.estimate()
+	}
+
+	fn swap_rows_run(
+		&self,
+		plan: &SwapPlan,
+		mat: MatMut<'_, T, usize, usize>,
+		trans: &[usize],
+		par: Par<'_>,
+		_: &mut MemStack,
+	) {
+		plan.check(&mat, trans, &par);
+		#[cfg(feature = "trace-plans")]
+		crate::trace::note(crate::trace::Primitive::SwapRows, plan);
+		run_swap(plan, mat, trans, par)
 	}
 }
 

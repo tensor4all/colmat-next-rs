@@ -9,6 +9,24 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `colmat-primitives`, `colmat-kernels` (#78; #54 stage 3, #60 step 4): the row transpositions
+  of the LU factorization (`swap_rows`) as a backend primitive, the first of the two LU
+  primitives approved on #78. `Backend<T>` gains `swap_rows_plan(SwapRowsCall, ParShape)`,
+  `swap_rows_scratch`, `swap_rows_estimate`, `swap_rows_run` and `swap_rows_run_alloc`. A run
+  swaps row `j` of `mat` with row `j + trans[j]`, for `j` in order, on every column, with
+  `trans` as `usize` offsets (the LU driver will convert colmat-rs's index type). It takes no
+  scratch. On a team the columns are split over the participants of `par`; the driver chooses
+  that width, as colmat-rs's `swap_stage_width` did, and the plan's estimate reports the serial
+  time at the `lu_swap` rate. An offset past the last row panics before the first swap.
+  `colmat_primitives::swap` ports colmat-rs's `apply_transpositions` and `swap_elems` (`45a5be2`),
+  with the walk chosen by the plan from the strides: whole rows for a row-major `mat`
+  (tensor4all/faer#314), a column at a time otherwise. Both backends run that kernel, and
+  `swap::swap_rows` is the entry without a plan of its own. The conformance suite checks it bit
+  for bit against the swaps applied one at a time (`swap_rows_*`: 16 layouts, three entries,
+  teams of 2 to 8, the plan, validation), and `colmat-core`'s `no_alloc` checks the native
+  backend on `Par::Seq` and on teams. `colmat-core` re-exports `SwapRowsCall` and `swap`;
+  `trace::Primitive` gains `SwapRows`.
+
 - `colmat-lapack` (#75; #54 stage 2, #60 step 5): a new crate of LAPACK-level routines generic
   over the backend (`kernel-selection.md` §11.3), with the Cholesky factorization:
   `cholesky::llt_in_place` factors the lower triangle of a column-major `a` in place on any
