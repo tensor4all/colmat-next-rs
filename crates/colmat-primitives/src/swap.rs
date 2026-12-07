@@ -212,7 +212,7 @@ fn split(n: usize, degree: usize) -> (usize, usize) {
 
 /// colmat-rs's `apply_transpositions` on one thread: whole rows for a row-major `mat`, a column
 /// at a time otherwise.
-fn swap_seq<T>(
+pub(crate) fn swap_seq<T>(
 	mut mat: MatMut<'_, T, usize, usize>,
 	trans: &[usize],
 	row_major: bool,

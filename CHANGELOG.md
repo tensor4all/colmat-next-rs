@@ -9,6 +9,33 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `colmat-primitives`, `colmat-kernels` (#78; #54 stage 3, #60 step 4): the leaf of the LU
+  factorization with partial pivoting (`lu_leaf`) as a backend primitive, the second of the two
+  LU primitives approved on #78. `Backend<T>` gains `lu_leaf_plan(LuLeafCall, ParShape)`,
+  `lu_leaf_scratch`, `lu_leaf_estimate`, `lu_leaf_run` and `lu_leaf_run_alloc`; `LuLeafCall`
+  holds the shape, the panel `start..end` and the strides. A run factors the columns
+  `start..end` of `a` in place and writes `trans[..end - start]` as `usize` offsets. The pivot is
+  the first row of the largest `abs1`; a NaN is never chosen, and a zero or NaN column gives
+  offset 0. The pivot row is swapped across every column of `a`. An exactly zero pivot leaves its
+  column unscaled, and a subnormal pivot divides elementwise after an exact rescaling. The update
+  is one fused multiply-add of the scalar's SIMD provider on every kernel. The run returns the
+  number of nonzero offsets, on the calling thread. `colmat_primitives::lu` ports colmat-rs's
+  scalar leaf (`45a5be2`) with the update spelled as that multiply-add, as the maintainer asked on
+  #78 (colmat-rs used a rank-one `matmul`). `GenericBackend` runs it for every scalar, without
+  staging. `NativeBackend` runs colmat-rs's SIMD leaf (`leaf_step_simd`) for `f32` and `f64` on
+  a column-major panel and the scalar leaf otherwise. A row-major panel is staged into a
+  column-major buffer of the plan's scratch, taken uninitialised (#79), where colmat-rs used a
+  zero-filled heap `Vec`. The conformance suite checks it (`lu_leaf_*`):
+  - `P·A = L·U` within `c·ε·|L|·|U|`;
+  - the other columns swapped exactly;
+  - the same `trans` and bits on 16 layouts and three entries;
+  - the pivot rules (ties in every lane position, NaN, zero column, subnormal pivot);
+  - reproducibility, the plan and validation.
+
+  `colmat-kernels` checks that its leaf has the generic leaf's bits, and `colmat-core`'s
+  `no_alloc` checks the native leaf. `colmat-core` re-exports `LuLeafCall` and `lu`;
+  `trace::Primitive` gains `LuLeaf`.
+
 - `colmat-primitives`, `colmat-kernels` (#78; #54 stage 3, #60 step 4): the row transpositions
   of the LU factorization (`swap_rows`) as a backend primitive, the first of the two LU
   primitives approved on #78. `Backend<T>` gains `swap_rows_plan(SwapRowsCall, ParShape)`,

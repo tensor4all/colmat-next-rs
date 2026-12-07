@@ -10,8 +10,8 @@
 //! The trait holds the matrix product (P1; design record §5), its triangular-output variant
 //! ([`Backend::gemmt_run`], the `herk`/`syrk` update; #66), the triangular solve
 //! ([`Backend::trsm_run`], #66), the leaf of the Cholesky factorization
-//! ([`Backend::potrf_leaf_run`], #60 step 5) and the row transpositions of the LU factorization
-//! ([`Backend::swap_rows_run`], #78). The contract of the product is what a driver may rely on
+//! ([`Backend::potrf_leaf_run`], #60 step 5), and the row transpositions and the leaf of the LU
+//! factorization ([`Backend::swap_rows_run`], [`Backend::lu_leaf_run`], #78). The contract of the product is what a driver may rely on
 //! whichever backend runs it, and the triangular-output product keeps it on the lower triangle:
 //!
 //! - `dst` is `m x n`, `lhs` is `m x k`, `rhs` is `k x n`, with any strides; `dst` does not alias
@@ -222,6 +222,53 @@ impl SwapRowsCall {
 	}
 }
 
+/// The call an LU-leaf plan is made for: the columns `start..end` of an `m x n` `a` factored
+/// with partial pivoting, and the strides of `a`.
+///
+/// The strides are in the call because a plan may choose by them: `NativeBackend` copies a
+/// row-major panel into a column-major buffer of its scratch (colmat-rs
+/// `lu_in_place_unblocked_row_major`; #78). Built with [`LuLeafCall::new`], since fields may be
+/// added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LuLeafCall {
+	/// The rows of `a`.
+	pub m: usize,
+	/// The columns of `a`.
+	pub n: usize,
+	/// The first column of the panel.
+	pub start: usize,
+	/// One past the last column of the panel.
+	pub end: usize,
+	/// The row stride of `a`.
+	pub row_stride: isize,
+	/// The column stride of `a`.
+	pub col_stride: isize,
+}
+
+impl LuLeafCall {
+	/// The call of the panel `start..end` of an `m x n` `a` with strides
+	/// `(row_stride, col_stride)`.
+	#[inline]
+	pub const fn new(
+		m: usize,
+		n: usize,
+		start: usize,
+		end: usize,
+		row_stride: isize,
+		col_stride: isize,
+	) -> Self {
+		Self {
+			m,
+			n,
+			start,
+			end,
+			row_stride,
+			col_stride,
+		}
+	}
+}
+
 /// What an estimate tells a driver: the serial time of a plan, and the width it runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -245,8 +292,8 @@ impl Estimate {
 ///
 /// So far the matrix product (P1), `dst ← α·op(lhs)·op(rhs)` or `dst ← dst + α·op(lhs)·op(rhs)`,
 /// the same product on the lower triangle of `dst` (`gemmt`), the solve with a lower triangle
-/// (`trsm`), the leaf of the Cholesky factorization (`potrf_leaf`) and the row transpositions of
-/// the LU factorization (`swap_rows`).
+/// (`trsm`), the leaf of the Cholesky factorization (`potrf_leaf`), and the row transpositions
+/// and the leaf of the LU factorization (`swap_rows`, `lu_leaf`).
 pub trait Backend<T: ComplexField>: Send + Sync {
 	/// The backend's choice for one matrix product. `Eq`, so that the conformance suite can
 	/// check that a plan is a function of its inputs (#60 step 3).
@@ -586,5 +633,72 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 			None => MemStack::new(&mut empty),
 		};
 		self.swap_rows_run(plan, mat, trans, par, stack)
+	}
+
+	/// The backend's choice for one LU leaf. `Eq` as [`Backend::GemmPlan`].
+	type LuLeafPlan: Copy
+		+ PartialEq
+		+ Eq
+		+ core::fmt::Debug
+		+ Send
+		+ Sync
+		+ 'static;
+
+	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
+	fn lu_leaf_plan(&self, call: LuLeafCall, par: ParShape)
+	-> Self::LuLeafPlan;
+
+	/// The scratch [`Backend::lu_leaf_run`] needs for `plan`.
+	fn lu_leaf_scratch(&self, plan: &Self::LuLeafPlan) -> StackReq;
+
+	/// The serial time and the width of `plan`, for a driver's decisions.
+	fn lu_leaf_estimate(&self, plan: &Self::LuLeafPlan) -> Estimate;
+
+	/// The leaf, as `plan` says: the columns `start..end` of `a` factored in place with partial
+	/// pivoting, the pivots' rows swapped across every column of `a`, `trans[..end - start]`
+	/// written; returns the number of transpositions that are not the identity. The contract
+	/// (the pivot choice, the scaling, the update) is in [`crate::lu`]; the rest is that of
+	/// [`Backend::gemm_run`]: no allocation beyond `stack`, the participants of `par` only, and
+	/// the same bits for the same plan and view.
+	///
+	/// # Panics
+	///
+	/// When `a` is not of `plan`'s call (its shape and its strides), `start..end` is not its
+	/// panel, `trans` does not hold `end - start` offsets, or `par` is not of its parallelism;
+	/// when `stack` cannot hold [`Backend::lu_leaf_scratch`] of `plan`. Each before `a` is
+	/// written.
+	#[allow(clippy::too_many_arguments)]
+	fn lu_leaf_run(
+		&self,
+		plan: &Self::LuLeafPlan,
+		a: MatMut<'_, T, usize, usize>,
+		start: usize,
+		end: usize,
+		trans: &mut [usize],
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> usize;
+
+	/// [`Backend::lu_leaf_run`] with working memory the backend finds itself, as
+	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
+	/// [`Backend::lu_leaf_scratch`] (nothing when it is empty) and calls
+	/// [`Backend::lu_leaf_run`].
+	fn lu_leaf_run_alloc(
+		&self,
+		plan: &Self::LuLeafPlan,
+		a: MatMut<'_, T, usize, usize>,
+		start: usize,
+		end: usize,
+		trans: &mut [usize],
+		par: Par<'_>,
+	) -> usize {
+		let req = self.lu_leaf_scratch(plan);
+		let mut empty = [];
+		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
+		let stack = match &mut buf {
+			Some(buf) => MemStack::new(buf),
+			None => MemStack::new(&mut empty),
+		};
+		self.lu_leaf_run(plan, a, start, end, trans, par, stack)
 	}
 }

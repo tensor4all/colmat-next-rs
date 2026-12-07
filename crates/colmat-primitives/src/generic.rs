@@ -23,11 +23,12 @@
 //!   for a dot product, `KC`/`NC` blocking), so their rounding is the same.
 
 use crate::backend::{
-	Backend, Estimate, GemmCall, GemmtCall, PotrfLeafCall, SwapRowsCall,
-	TrsmCall,
+	Backend, Estimate, GemmCall, GemmtCall, LuLeafCall, PotrfLeafCall,
+	SwapRowsCall, TrsmCall,
 };
 use crate::col::{ColMut, ColRef};
 use crate::gemmt::{RecursivePlan, recursive_scratch, run_recursive};
+use crate::lu::{LuLeafPlan, lu_leaf_scratch, run_lu_leaf, scalar_leaf};
 use crate::mat::{AsMatMut, MatMut, MatRef};
 use crate::potrf::{
 	LeafInfo, LeafPlan, NonPositivePivot, Regularization, leaf_scratch,
@@ -914,6 +915,43 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::SwapRows, plan);
 		run_swap(plan, mat, trans, par)
+	}
+
+	type LuLeafPlan = LuLeafPlan;
+
+	/// The scalar leaf for every scalar, without staging (the maintainer on #78): the generic
+	/// backend is the reference, and a panel that is not column-major runs on `a` as it is.
+	#[inline]
+	fn lu_leaf_plan(&self, call: LuLeafCall, par: ParShape) -> LuLeafPlan {
+		LuLeafPlan::new(call, par, generic_ns_per_mac::<T>(), false)
+	}
+
+	/// Empty: the plan does not stage.
+	fn lu_leaf_scratch(&self, plan: &LuLeafPlan) -> StackReq {
+		lu_leaf_scratch::<T>(plan)
+	}
+
+	#[inline]
+	fn lu_leaf_estimate(&self, plan: &LuLeafPlan) -> Estimate {
+		plan.estimate()
+	}
+
+	fn lu_leaf_run(
+		&self,
+		plan: &LuLeafPlan,
+		a: MatMut<'_, T, usize, usize>,
+		start: usize,
+		end: usize,
+		trans: &mut [usize],
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> usize {
+		plan.check(&a, start, end, trans, &par);
+		#[cfg(feature = "trace-plans")]
+		crate::trace::note(crate::trace::Primitive::LuLeaf, plan);
+		run_lu_leaf(plan, a, start, end, trans, stack, |a, s, e, t| {
+			scalar_leaf(a.as_dyn_stride_mut(), s, e, t)
+		})
 	}
 }
 

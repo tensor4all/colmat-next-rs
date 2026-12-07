@@ -50,6 +50,8 @@ pub enum Primitive {
 	/// The row transpositions of the LU factorization
 	/// ([`Backend::swap_rows_run`](crate::Backend::swap_rows_run)).
 	SwapRows,
+	/// The leaf of the LU factorization ([`Backend::lu_leaf_run`](crate::Backend::lu_leaf_run)).
+	LuLeaf,
 }
 
 /// A plan a backend can record: any `Debug` value with no borrows.

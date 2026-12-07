@@ -513,6 +513,79 @@ fn native_swap_rows_allocates_nothing_from_the_first_call() {
 	on_fresh_threads(check_native_swap_rows);
 }
 
+/// The native LU leaf with a stack of its plan's scratch, column-major (the SIMD leaf of `f64`
+/// and the scalar leaf of `c64`) and row-major (the staged panel), with columns on both sides of
+/// the panel. The leaf runs on the calling thread, on any `par`.
+fn check_native_lu_leaf(mut par: Par<'_>) {
+	use colmat_core::{Backend, LuLeafCall, NativeBackend};
+	let degree = par.degree();
+	let (m, n, start, end) = (70usize, 16usize, 3usize, 11usize);
+	let value = |i: usize, j: usize| ((i * 7 + j * 13) % 17) as f64 - 8.0;
+	macro_rules! check {
+		($ty:ty, $values:expr) => {{
+			let values: Mat<$ty> = $values;
+			let mut trans = vec![0usize; end - start];
+			for row_major in [false, true] {
+				let mut a = if row_major {
+					values.transpose().to_owned()
+				} else {
+					values.clone()
+				};
+				let view = if row_major {
+					a.as_mut().transpose_mut().as_dyn_stride_mut()
+				} else {
+					a.as_mut().as_dyn_stride_mut()
+				};
+				let call = LuLeafCall::new(
+					m,
+					n,
+					start,
+					end,
+					view.row_stride(),
+					view.col_stride(),
+				);
+				let plan = Backend::<$ty>::lu_leaf_plan(
+					&NativeBackend,
+					call,
+					par.shape(),
+				);
+				let mut buf = MemBuffer::new(Backend::<$ty>::lu_leaf_scratch(
+					&NativeBackend,
+					&plan,
+				));
+				let n_alloc = allocations(|| {
+					Backend::<$ty>::lu_leaf_run(
+						&NativeBackend,
+						&plan,
+						view,
+						start,
+						end,
+						&mut trans,
+						par.reborrow(),
+						MemStack::new(&mut buf),
+					);
+				});
+				assert_eq!(
+					n_alloc,
+					0,
+					"native lu_leaf {} row-major {row_major} on {degree}",
+					stringify!($ty)
+				);
+			}
+		}};
+	}
+	check!(f64, Mat::from_fn(m, n, value));
+	check!(
+		c64,
+		Mat::from_fn(m, n, |i, j| c64::new(value(i, j), (i % 5) as f64))
+	);
+}
+
+#[test]
+fn native_lu_leaf_allocates_nothing_from_the_first_call() {
+	on_fresh_threads(check_native_lu_leaf);
+}
+
 /// The Cholesky driver of `colmat-lapack` (#75) on the native backend, with a stack of its
 /// scratch: the factorization (through the recursion) and the solve.
 fn check_native_llt(mut par: Par<'_>) {
