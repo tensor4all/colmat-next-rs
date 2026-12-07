@@ -136,10 +136,16 @@ mod tests {
 	use dyn_stack::MemBuffer;
 
 	/// Each default entry gives the bits of the same entry on `NativeBackend`, and the scratch
-	/// query is that backend's, for a triangle computed whole and one the recursion halves.
+	/// query is that backend's, for a triangle computed whole and one the recursion halves (of
+	/// order 17 under Miri, the smallest above the base case of 16).
 	#[test]
 	fn the_default_entries_run_on_the_native_backend() {
-		for (n, k) in [(9, 4), (70, 33)] {
+		let shapes: &[(usize, usize)] = if cfg!(miri) {
+			&[(9, 4), (17, 3)]
+		} else {
+			&[(9, 4), (70, 33)]
+		};
+		for &(n, k) in shapes {
 			let a = Mat::<c64>::from_fn(n, k, |i, j| {
 				c64::new(i as f64 - 0.5 * j as f64, 0.25 * (i + j) as f64)
 			});

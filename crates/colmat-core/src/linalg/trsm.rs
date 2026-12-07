@@ -105,10 +105,16 @@ mod tests {
 
 	/// Each default entry gives the bits of the same entry on `NativeBackend`, and the scratch
 	/// query is that backend's, for a solve by substitution and one the recursion cuts, with
-	/// columns 4 KiB apart in the second (which the native plan stages).
+	/// columns 4 KiB apart in the second (which the native plan stages). Under Miri the second
+	/// has 16 rows and 24 columns, the smallest solve the plan stages.
 	#[test]
 	fn the_default_entries_run_on_the_native_backend() {
-		for (n, k, ld) in [(3, 2, 3), (40, 30, 256)] {
+		let shapes: &[(usize, usize, usize)] = if cfg!(miri) {
+			&[(3, 2, 3), (16, 24, 256)]
+		} else {
+			&[(3, 2, 3), (40, 30, 256)]
+		};
+		for &(n, k, ld) in shapes {
 			let a = Mat::<c64>::from_fn(n, n, |i, j| {
 				if i == j {
 					c64::new(2.0, 0.5)

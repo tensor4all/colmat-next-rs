@@ -212,6 +212,21 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- CI and tests (#84): the weekly Miri jobs finish within their 60-minute limit again. On
+  2026-12-06 both ran out of time: the tests added since 2026-11-29 (trsm, the Cholesky leaf and
+  driver, `swap_rows`) had grown them past it.
+  - Under Miri, the tests of the triangular solve and the triangular product run the smallest
+    case of each path they cover, instead of the larger one they run natively: a solve the plan
+    stages has 16 rows and 24 columns 4 KiB apart (instead of 40 and 30), in the conformance suite,
+    in `colmat-kernels`' `the_staged_solve_is_bitwise_the_in_place_one` and in `colmat-core`'s
+    `trsm` test; `colmat-core`'s `gemmt` and `matmul` tests use a triangle of order 17 and shapes
+    of at most 17 rows (the native product runs the generic kernels under Miri at every size).
+  - `the_staged_solve_is_bitwise_the_in_place_one` draws each right-hand side afresh and compares
+    the `n` rows the solve writes, instead of cloning and comparing the whole `4 KiB x k` buffer,
+    which took most of its time under Miri.
+  - `heavy-tests.yml` runs each aliasing model in three jobs (the `f64` half of `colmat-kernels`'
+    conformance suite, the rest of `colmat-kernels`, and the other crates with the doctests), which
+    together run every test the single job ran.
 - `colmat-traits`: `std` now turns on `pulp/x86-v3` (runtime-detected AVX2/FMA dispatch on
   x86-64; a no-op elsewhere), and the separate `x86-v3` feature is removed (breaking). Every crate
   above forwards its `std` to `colmat-traits/std`, so a build of `colmat-base`,

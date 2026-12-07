@@ -31,7 +31,7 @@ This file only records what is specific to `colmat-next-rs`:
 ## Anything here that departs from the shared rules
 
 None. Miri runs weekly (Sunday 18:00 UTC, #31) over the lib tests and doctests of every crate of the workspace
-(`heavy-tests.yml`), once under Stacked Borrows and once under Tree Borrows (#16); tests that build a threadteam pool
+(`heavy-tests.yml`), once under Stacked Borrows and once under Tree Borrows (#16), each in three jobs (#84); tests that build a threadteam pool
 are skipped under Miri, which does not support the foreign functions the pool calls (#20). It ran nightly until #31:
 the two jobs had become 47 of the 51 runner-minutes of a night. What weekly costs: a Miri failure caused outside the
 unsafe code, such as a dependency update or a test that grows (as in #21), now surfaces up to a week later instead of
