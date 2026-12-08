@@ -943,7 +943,16 @@ fn the_staged_solve_is_bitwise_the_in_place_one() {
 				T::from_parts(re / n as f64, im / n as f64)
 			}
 		});
-		let b = Mat::<T>::from_fn(ld, k, |_, _| rng.scalar());
+		// The right-hand side is drawn afresh for each solve, from the generator's state here,
+		// rather than cloned: under Miri a clone of the whole `ld x k` buffer takes about half a
+		// minute and a comparison of it a minute (a solve, eight seconds), and the solve touches
+		// only its first `n` rows. That the rows below stay untouched is the conformance suite's
+		// padding check (`trsm_matches_the_reference`, at this stride).
+		let state = rng.0;
+		let b = || {
+			let mut rng = Rng(state);
+			Mat::<T>::from_fn(ld, k, |_, _| rng.scalar())
+		};
 		for unit in [false, true] {
 			for conj in [Conj::No, Conj::Yes] {
 				let call = TrsmCall::new(n, k, unit, 1, ld as isize);
@@ -951,7 +960,7 @@ fn the_staged_solve_is_bitwise_the_in_place_one() {
 					let plan =
 						SolvePlan::new::<T>(call, ParShape::Seq, 1.0, stage);
 					let req = solve_scratch::<T, _>(&NativeBackend, &plan);
-					let mut x = b.clone();
+					let mut x = b();
 					let mut buf = MemBuffer::new(req);
 					run_solve(
 						&NativeBackend,
@@ -962,7 +971,10 @@ fn the_staged_solve_is_bitwise_the_in_place_one() {
 						Par::Seq,
 						MemStack::new(&mut buf),
 					);
-					(x, req.unaligned_bytes_required())
+					(
+						x.as_ref().subrows(0, n).to_owned(),
+						req.unaligned_bytes_required(),
+					)
 				};
 				let (staged, with) = solve(true);
 				let (in_place, without) = solve(false);
@@ -984,8 +996,10 @@ fn the_staged_solve_is_bitwise_the_in_place_one() {
 			}
 		}
 	}
-	check::<f64>(40, 30);
-	check::<c64>(40, 30);
+	// Under Miri, the smallest solve the plan stages: 16 rows and 24 columns 4 KiB apart.
+	let (n, k) = if cfg!(miri) { (16, 24) } else { (40, 30) };
+	check::<f64>(n, k);
+	check::<c64>(n, k);
 	#[cfg(not(miri))]
 	{
 		check::<f32>(128, 64);

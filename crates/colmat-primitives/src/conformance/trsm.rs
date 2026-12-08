@@ -402,7 +402,8 @@ fn shapes() -> Vec<(usize, usize)> {
 /// [`Backend::trsm_run_alloc`] alternately, one pair in three of those, on a lower or unit lower
 /// triangle. A right-hand side of order 40 whose columns are 4 KiB apart (the stride a staging plan
 /// copies away from) goes through every entry and triangle. Under Miri, each layout of `B` once per
-/// shape, through the driver, and four of them through `trsm_run`.
+/// shape, through the driver, and four of them through `trsm_run`; the right-hand side 4 KiB apart
+/// has order 16 and 24 columns, the smallest that is staged.
 ///
 /// # Panics
 ///
@@ -491,8 +492,10 @@ pub fn trsm_matches_the_reference_with<T: Scalar, B: Backend<T>>(
 			}
 		}
 	}
-	// columns 4 KiB apart: a plan that stages copies them
-	let (n, k) = (40, 30);
+	// columns 4 KiB apart: a plan that stages copies them. Under Miri, the smallest such solve
+	// the recursion cuts: 16 rows (`stage::MIN_ROWS`) and 24 columns, the fewest whose lines
+	// share one L1 set often enough to stage (`stage::MIN_LINES_PER_SET`).
+	let (n, k) = if cfg!(miri) { (16, 24) } else { (40, 30) };
 	let aliased = (1, aliased_stride::<T>());
 	for (t, triangular) in TRIANGULARS.into_iter().enumerate() {
 		for entry in [Entry::Driver, Entry::Run, Entry::RunAlloc] {
