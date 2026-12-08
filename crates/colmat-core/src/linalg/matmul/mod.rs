@@ -16,10 +16,11 @@
 
 use crate::DefaultBackend;
 use colmat_base::mat::{AsMatMut, AsMatRef};
+use colmat_base::workspace::ScratchReq;
 use colmat_base::{Accum, Conj, Par, ParShape, Shape};
 use colmat_primitives::matmul as on;
 use colmat_traits::Conjugate;
-use dyn_stack::{MemStack, StackReq};
+use dyn_stack::MemStack;
 
 /// The scratch [`matmul_with_scratch`] needs for an `m x n` product of depth `k` on `par`:
 /// [`colmat_primitives::matmul::matmul_scratch`] on the default backend.
@@ -28,13 +29,14 @@ pub fn matmul_scratch<T: DefaultBackend>(
 	n: usize,
 	k: usize,
 	par: ParShape,
-) -> StackReq {
+) -> ScratchReq {
 	on::matmul_scratch(T::default_backend(), m, n, k, par)
 }
 
 /// [`colmat_primitives::matmul::matmul_with_scratch`] on the default backend: the product with
 /// all working memory taken from `stack`, which must hold
-/// [`matmul_scratch::<T>(m, n, k, par.shape())`](matmul_scratch).
+/// [`matmul_scratch::<T>(m, n, k, par.shape())`](matmul_scratch) on the caller-backed route at
+/// the degree of `par` ([`.caller_backed(par.degree())`](ScratchReq::caller_backed)).
 ///
 /// # Panics
 ///

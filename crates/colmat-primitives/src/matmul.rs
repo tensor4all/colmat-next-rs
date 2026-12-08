@@ -26,6 +26,7 @@ use crate::backend::{Backend, GemmCall};
 use crate::generic;
 use crate::mat::{AsMatMut, AsMatRef, MatMut, MatRef};
 use crate::{Accum, Conj, Par, ParShape, Shape};
+use colmat_base::workspace::{ScratchReq, take_region};
 use colmat_traits::math_utils::zero;
 use colmat_traits::{ComplexField, Conjugate};
 use dyn_stack::{MemBuffer, MemStack, StackReq};
@@ -48,30 +49,49 @@ fn precondition<M: Shape, N: Shape, K: Shape>(
 }
 
 /// The scratch [`matmul_with_scratch`] needs on `backend` for an `m x n` product of depth `k`
-/// on `par`.
+/// on `par`, in three classes ([`ScratchReq`], #79).
 ///
 /// It depends on the shape and the parallelism only, not on the strides or the conjugation.
-/// It holds the backend's own ([`Backend::gemm_scratch`] of its plan), and the partial sums of
-/// a column-major matrix-vector product whose depth a team splits (`nrows x width` elements,
-/// #28): see [`matmul_with_scratch`], "Rounding on a team". On x86-64 the packed products of
-/// `colmat-kernels` ask for about twice the L3 size per participant whatever their shape: see
-/// [`matmul_with_scratch`], "Allocation".
+/// It holds the backend's own ([`Backend::gemm_scratch`] of its plan), and, as `shared`, the
+/// partial sums of a column-major matrix-vector product whose depth a team splits
+/// (`nrows x width` elements, #28): see [`matmul_with_scratch`], "Rounding on a team". On x86-64
+/// the packed products of `colmat-kernels` ask for about twice the L3 size per participant
+/// whatever their shape: see [`matmul_with_scratch`], "Allocation".
+///
+/// The stack of [`matmul_with_scratch`] holds it caller-backed on the degree of `par`
+/// ([`ScratchReq::caller_backed`]).
 pub fn matmul_scratch<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	m: usize,
 	n: usize,
 	k: usize,
 	par: ParShape,
-) -> StackReq {
+) -> ScratchReq {
+	matmul_needs(backend, m, n, k, par).0
+}
+
+/// [`matmul_scratch`], and the width the call takes it at: its plan's.
+pub(crate) fn matmul_needs<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	m: usize,
+	n: usize,
+	k: usize,
+	par: ParShape,
+) -> (ScratchReq, usize) {
 	if m == 0 || n == 0 || k == 0 {
-		return StackReq::EMPTY;
+		return (ScratchReq::EMPTY, 1);
 	}
 	// The general product: every shape reaches it when its layout has no shortcut (a strided
 	// vector, a rank-one product whose `dst` is neither column- nor row-major), and the query
 	// does not see the layout.
 	let plan = backend.gemm_plan(GemmCall::new(m, n, k), par);
-	let general = backend.gemm_scratch(&plan);
-	driver_scratch::<T>(m, n, k, par).or(general)
+	let width = backend.gemm_estimate(&plan).width;
+	// the participants are one domain on the caller-backed route (spec §6.3)
+	let general = backend.gemm_scratch(&plan, width);
+	(
+		ScratchReq::shared(driver_scratch::<T>(m, n, k, par)).or(general),
+		width,
+	)
 }
 
 /// The scratch of the driver itself, without the backend's: the partial sums of a column-major
@@ -103,8 +123,11 @@ fn driver_scratch<T: ComplexField>(
 /// `dst ← dst + α·op(lhs)·op(rhs)` (for [`Accum::Add`]), where `op` conjugates an operand when
 /// its `Conj` says so, on `backend`, with all working memory taken from `stack`.
 ///
-/// `stack` must hold [`matmul_scratch(backend, m, n, k, par.shape())`](matmul_scratch). The
-/// call allocates nothing else, from the first call on, except as below.
+/// `stack` must hold [`matmul_scratch(backend, m, n, k, par.shape())`](matmul_scratch) on the
+/// caller-backed route at the degree of `par`
+/// ([`.caller_backed(par.degree())`](ScratchReq::caller_backed)); the call takes it at the
+/// width of the backend's plan, which is at most that. The call allocates nothing else, from
+/// the first call on, except as below.
 ///
 /// # Allocation
 ///
@@ -188,8 +211,12 @@ pub fn matmul_with_scratch<
 		dst.ncols().unbound(),
 		lhs.ncols().unbound(),
 	);
-	let req = matmul_scratch(backend, m, n, k, par.shape());
-	equator::assert!(stack.can_hold(req));
+	// the call takes the scratch at its plan's width, at most the degree of `par`
+	let (req, width) = matmul_needs(backend, m, n, k, par.shape());
+	let bytes = req.caller_backed_bytes(width);
+	equator::assert!(stack.can_hold(req.caller_backed(width)));
+	let (region, _) = take_region(stack, bytes);
+	let stack = MemStack::new(region);
 	matmul_imp(
 		backend,
 		dst.as_dyn_mut().as_dyn_stride_mut(),
@@ -345,7 +372,8 @@ pub fn matmul<
 /// Where the backend's working memory comes from.
 #[derive(Clone, Copy)]
 enum Packing {
-	/// From the stack ([`Backend::gemm_run`]), which holds [`matmul_scratch`].
+	/// From the stack ([`Backend::gemm_run`]), which holds [`matmul_scratch`] caller-backed at
+	/// the plan's width.
 	Stack,
 	/// From the backend ([`Backend::gemm_run_alloc`]); the stack holds [`driver_scratch`].
 	Provider,

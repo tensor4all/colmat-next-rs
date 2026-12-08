@@ -396,6 +396,130 @@ mod team {
 		}
 	}
 
+	/// Each block of `for_each_child_with_scratch` gets a part of its own, sized for the width of
+	/// the sub-team that walks it, and the parts add up to `dealt_bytes` (#79): on a flat fork, on
+	/// the halving split of a wide team (70 > `FLAT_JOBS`), and on a heavy producer.
+	#[test]
+	#[cfg_attr(
+		miri,
+		ignore = "threadteam's pool calls foreign functions Miri does not support"
+	)]
+	fn for_each_child_with_scratch_gives_each_block_its_own_part() {
+		use crate::utils::team::{dealt_bytes, for_each_child_with_scratch};
+		use std::sync::Mutex;
+		let part_bytes = |w: usize| 64 + 128 * w;
+		for (width, len, n_jobs, big) in [
+			(8usize, 1000usize, 7usize, false),
+			(8, 1000, 3, true),
+			(7, 5, 7, false),
+			(70, 1000, 70, false),
+			(70, 333, 69, true),
+			(5, 3, 1, false),
+		] {
+			with_par(width, |par| {
+				let Par::Team(team) = par else { unreachable!() };
+				let total = if big {
+					dealt_bytes::<Mapped<fn(usize) -> usize, 512>>(
+						width, n_jobs, len, part_bytes,
+					)
+				} else {
+					dealt_bytes::<core::ops::Range<usize>>(
+						width, n_jobs, len, part_bytes,
+					)
+				};
+				let mut scratch =
+					vec![core::mem::MaybeUninit::<u8>::uninit(); total + 7];
+				let base = scratch.as_ptr() as usize;
+				let seen: Mutex<Vec<(usize, usize, usize, usize)>> =
+					Mutex::new(Vec::new());
+				let f = |i: usize,
+				         child: TeamExec<'_>,
+				         stack: &mut dyn_stack::MemStack| {
+					let (buf, _) = stack.make_uninit::<u8>(0);
+					let start = buf.as_ptr() as usize - base;
+					let w = child.size().get();
+					// the whole part is this item's to write
+					let (all, _) = stack.make_with::<u8>(part_bytes(w), |_| 1);
+					assert_eq!(all.len(), part_bytes(w));
+					seen.lock().unwrap().push((i, start, part_bytes(w), w));
+				};
+				if big {
+					for_each_child_with_scratch(
+						team,
+						n_jobs,
+						mapped::<_, _, 512>(len, (|i| i) as fn(usize) -> usize),
+						&mut scratch,
+						part_bytes,
+						f,
+					);
+				} else {
+					for_each_child_with_scratch(
+						team,
+						n_jobs,
+						0..len,
+						&mut scratch,
+						part_bytes,
+						f,
+					);
+				}
+				let mut seen = seen.into_inner().unwrap();
+				assert_eq!(seen.len(), len, "{width} {len} {n_jobs} {big}");
+				seen.sort();
+				// the parts, each once, in order: contiguous and within `total`
+				let mut parts: Vec<(usize, usize)> =
+					seen.iter().map(|&(_, s, b, _)| (s, b)).collect();
+				parts.dedup();
+				let jobs = n_jobs.min(len).min(width);
+				assert_eq!(parts.len(), jobs, "{width} {len} {n_jobs} {big}");
+				let mut end = 0;
+				for &(s, b) in &parts {
+					assert_eq!(s, end, "{width} {len} {n_jobs} {big}");
+					end = s + b;
+				}
+				assert_eq!(end, total, "{width} {len} {n_jobs} {big}");
+				// the items of one part are a contiguous run of one block
+				for w in seen.windows(2) {
+					assert!(w[0].1 <= w[1].1);
+				}
+			});
+		}
+	}
+
+	/// A short scratch panics before any item runs.
+	#[test]
+	#[cfg_attr(
+		miri,
+		ignore = "threadteam's pool calls foreign functions Miri does not support"
+	)]
+	fn for_each_child_with_scratch_rejects_a_short_scratch() {
+		use crate::utils::team::{dealt_bytes, for_each_child_with_scratch};
+		let ran = AtomicUsize::new(0);
+		let out =
+			std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+				with_par(4, |par| {
+					let Par::Team(team) = par else { unreachable!() };
+					let total =
+						dealt_bytes::<core::ops::Range<usize>>(4, 4, 10, |w| {
+							64 * w
+						});
+					let mut scratch =
+						vec![core::mem::MaybeUninit::<u8>::uninit(); total - 1];
+					for_each_child_with_scratch(
+						team,
+						4,
+						0..10,
+						&mut scratch,
+						|w| 64 * w,
+						|_, _, _| {
+							ran.fetch_add(1, Ordering::Relaxed);
+						},
+					);
+				})
+			}));
+		assert!(out.is_err());
+		assert_eq!(ran.load(Ordering::Relaxed), 0);
+	}
+
 	/// A panic in one block reaches the caller after every block has finished, the items are
 	/// dropped once each, and the team stays usable.
 	#[test]

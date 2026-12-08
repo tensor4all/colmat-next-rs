@@ -46,9 +46,10 @@
 
 use crate::backend::{Backend, Estimate, GemmtCall};
 use crate::mat::{AsMatMut, AsMatRef, MatMut, MatRef};
-use crate::matmul::{matmul_scratch, matmul_with_conj, matmul_with_scratch};
+use crate::matmul::{matmul_needs, matmul_with_conj, matmul_with_scratch};
 use crate::zip::Diag;
 use crate::{Accum, Conj, Par, ParShape, Shape};
+use colmat_base::workspace::{ScratchReq, take_region};
 use colmat_base::{unzip, zip};
 use colmat_traits::math_utils::zero;
 use colmat_traits::{ComplexField, Conjugate};
@@ -217,28 +218,31 @@ fn halves(par: ParShape) -> (ParShape, ParShape) {
 	}
 }
 
-/// The scratch of a join of `a` and `b` on `par`: one after the other on one participant (the
-/// first on `par`, the second on `Par::Seq`, as `join_raw` runs them), side by side otherwise,
-/// the first taking the front of the stack.
+/// The scratch of a join of `a` and `b` on `par`, each given as its request and the width it
+/// takes it at: one after the other on one participant (the first on `par`, the second on
+/// `Par::Seq`, as `join_raw` runs them); side by side otherwise, the first's whole region in
+/// front (`shared` of the join), then the second's classes (#79).
 fn join_scratch(
 	par: ParShape,
-	a: impl FnOnce(ParShape) -> StackReq,
-	b: impl FnOnce(ParShape) -> StackReq,
-) -> StackReq {
+	a: impl FnOnce(ParShape) -> (ScratchReq, usize),
+	b: impl FnOnce(ParShape) -> (ScratchReq, usize),
+) -> ScratchReq {
 	if par.degree() < 2 {
-		return a(par).or(b(ParShape::Seq));
+		return a(par).0.or(b(ParShape::Seq).0);
 	}
 	let (pa, pb) = halves(par);
-	StackReq::new::<u8>(a(pa).unaligned_bytes_required()).and(b(pb))
+	let (ra, wa) = a(pa);
+	ScratchReq::shared(StackReq::new::<u8>(ra.caller_backed_bytes(wa)))
+		.and(b(pb).0)
 }
 
 /// Runs `a` and `b` as `join_raw` does, each with its part of `stack` ([`join_scratch`]):
-/// `a_req` is the scratch of `a` on the shape it runs at. Without a stack, both find their
-/// memory themselves.
+/// `a_req` is the scratch of `a` on the shape it runs at, and the width it takes it at. Without
+/// a stack, both find their memory themselves.
 fn join_with_stack(
 	par: Par<'_>,
 	stack: Option<&mut MemStack>,
-	a_req: impl FnOnce(ParShape) -> StackReq,
+	a_req: impl FnOnce(ParShape) -> (ScratchReq, usize),
 	a: impl Send + FnOnce(Par<'_>, Option<&mut MemStack>),
 	b: impl Send + FnOnce(Par<'_>, Option<&mut MemStack>),
 ) {
@@ -256,8 +260,9 @@ fn join_with_stack(
 			par,
 		),
 		Some(stack) => {
-			let bytes = a_req(pa).unaligned_bytes_required();
-			let (front, rest) = stack.make_aligned_uninit::<u8>(bytes, 1);
+			let (req, width) = a_req(pa);
+			let bytes = req.caller_backed_bytes(width);
+			let (front, rest) = take_region(stack, bytes);
 			colmat_base::utils::thread::join_raw(
 				move |par| a(par, Some(MemStack::new(front))),
 				move |par| b(par, Some(rest)),
@@ -267,45 +272,52 @@ fn join_with_stack(
 	}
 }
 
-/// The scratch of [`run_recursive`] under `plan`, on `backend`.
+/// The scratch of [`run_recursive`] under `plan`, on `backend`, in three classes: the parts of
+/// the joins as `shared`, the products' own classes as they are (#79). The run takes it at the
+/// plan's width.
 pub fn recursive_scratch<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &RecursivePlan,
-) -> StackReq {
+) -> ScratchReq {
 	let GemmtCall { n, k, .. } = plan.call;
 	if n == 0 || k == 0 {
-		return StackReq::EMPTY;
+		return ScratchReq::EMPTY;
 	}
-	triangle_scratch(backend, n, k, plan.par)
+	triangle_scratch(backend, n, k, plan.par).0
 }
 
-/// The scratch of one triangle of the recursion: what [`triangle`] takes.
+/// The scratch of one triangle of the recursion, what [`triangle`] takes, and the width it
+/// takes it at: the degree of `par` when its first join pays (the joins split the whole team),
+/// 1 otherwise (it runs on one participant).
 fn triangle_scratch<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	n: usize,
 	k: usize,
 	par: ParShape,
-) -> StackReq {
+) -> (ScratchReq, usize) {
 	let par = if join_pays::<T>(par, n, k) {
 		par
 	} else {
 		ParShape::Seq
 	};
+	let width = par.degree().max(1);
 	if n <= BASE {
-		return matmul_scratch(backend, n, n, k, par);
+		return (matmul_needs(backend, n, n, k, par).0, width);
 	}
 	let bs = n / 2;
-	join_scratch(
+	let req = join_scratch(
 		par,
-		|p| matmul_scratch(backend, n - bs, bs, k, p),
+		|p| matmul_needs(backend, n - bs, bs, k, p),
 		|p| {
-			join_scratch(
+			let req = join_scratch(
 				p,
 				|q| triangle_scratch(backend, bs, k, q),
 				|q| triangle_scratch(backend, n - bs, k, q),
-			)
+			);
+			(req, p.degree().max(1))
 		},
-	)
+	);
+	(req, width)
 }
 
 /// The lower triangle of the product as `plan` says, without its checks, on `backend`'s matrix
@@ -315,7 +327,8 @@ fn triangle_scratch<T: ComplexField, B: Backend<T>>(
 ///
 /// # Panics
 ///
-/// When `stack` cannot hold [`recursive_scratch`], before `dst` is written.
+/// When `stack` cannot hold [`recursive_scratch`] caller-backed at the plan's width, before
+/// `dst` is written.
 #[allow(clippy::too_many_arguments)]
 pub fn run_recursive<T: ComplexField, B: Backend<T>>(
 	backend: &B,
@@ -331,11 +344,15 @@ pub fn run_recursive<T: ComplexField, B: Backend<T>>(
 	stack: Option<&mut MemStack>,
 ) {
 	let GemmtCall { n, k, strict } = plan.call;
-	if let Some(stack) = &stack {
+	let stack = stack.map(|stack| {
 		// before anything is written: the first product of the recursion would find a short
 		// stack only after the blocks before it ran
-		equator::assert!(stack.can_hold(recursive_scratch(backend, plan)));
-	}
+		let req = recursive_scratch(backend, plan);
+		equator::assert!(stack.can_hold(req.caller_backed(plan.width)));
+		let (region, _) =
+			take_region(stack, req.caller_backed_bytes(plan.width));
+		MemStack::new(region)
+	});
 	if n == 0 || k == 0 {
 		// the driver handles both; a backend called directly does the same
 		if accum == Accum::Replace && k == 0 {
@@ -432,7 +449,7 @@ fn triangle<T: ComplexField, B: Backend<T>>(
 	join_with_stack(
 		par,
 		stack,
-		|p| matmul_scratch(op.backend, n - bs, bs, k, p),
+		|p| matmul_needs(op.backend, n - bs, bs, k, p),
 		|par, stack| block(op, dst_bl, op.accum, lhs_bot, rhs_left, par, stack),
 		|par, stack| {
 			join_with_stack(
@@ -499,20 +516,36 @@ fn precondition<N: Shape, K: Shape>(
 }
 
 /// The scratch [`gemmt_with_scratch`] needs on `backend` for a triangle of order `n` and depth
-/// `k` on `par`, with the diagonal or without it (`strict`): the backend's for its plan, and
-/// nothing for an empty triangle or a depth of zero. The same for an upper and a lower triangle.
+/// `k` on `par`, with the diagonal or without it (`strict`): the backend's for its plan, in three
+/// classes ([`ScratchReq`], #79), and nothing for an empty triangle or a depth of zero. The same
+/// for an upper and a lower triangle. The stack of [`gemmt_with_scratch`] holds it caller-backed
+/// on the degree of `par` ([`ScratchReq::caller_backed`]).
 pub fn gemmt_scratch<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	n: usize,
 	k: usize,
 	strict: bool,
 	par: ParShape,
-) -> StackReq {
+) -> ScratchReq {
+	gemmt_needs(backend, n, k, strict, par).0
+}
+
+/// [`gemmt_scratch`], and the width the call takes it at: its plan's.
+fn gemmt_needs<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	n: usize,
+	k: usize,
+	strict: bool,
+	par: ParShape,
+) -> (ScratchReq, usize) {
 	if n == 0 || k == 0 {
-		return StackReq::EMPTY;
+		return (ScratchReq::EMPTY, 1);
 	}
-	backend
-		.gemmt_scratch(&backend.gemmt_plan(GemmtCall::new(n, k, strict), par))
+	let plan = backend.gemmt_plan(GemmtCall::new(n, k, strict), par);
+	(
+		backend.gemmt_scratch(&plan),
+		backend.gemmt_estimate(&plan).width,
+	)
 }
 
 /// `dst ← α·op(lhs)·op(rhs)` (for [`Accum::Replace`]) or `dst ← dst + α·op(lhs)·op(rhs)` (for
@@ -520,8 +553,11 @@ pub fn gemmt_scratch<T: ComplexField, B: Backend<T>>(
 /// from `stack`. The entries of `dst` outside the triangle are neither read nor written, and
 /// with `Replace` none is read.
 ///
-/// `stack` must hold [`gemmt_scratch(backend, n, k, triangle.is_strict(), par.shape())`](gemmt_scratch).
-/// The call allocates nothing else if the backend keeps its contract. The rounding is that of
+/// `stack` must hold [`gemmt_scratch(backend, n, k, triangle.is_strict(), par.shape())`](gemmt_scratch)
+/// on the caller-backed route at the degree of `par`
+/// ([`.caller_backed(par.degree())`](ScratchReq::caller_backed)); the call takes it at the width
+/// of the backend's plan, which is at most that. The call allocates nothing else if the backend
+/// keeps its contract. The rounding is that of
 /// the matrix product ([`matmul_with_scratch`], "Rounding on a team"): the same call at the same
 /// width gives the same bits.
 ///
@@ -562,8 +598,9 @@ pub fn gemmt_with_scratch<
 		rhs.ncols(),
 	);
 	let (n, k) = (dst.nrows().unbound(), lhs.ncols().unbound());
-	let req = gemmt_scratch(backend, n, k, triangle.is_strict(), par.shape());
-	equator::assert!(stack.can_hold(req));
+	let (req, width) =
+		gemmt_needs(backend, n, k, triangle.is_strict(), par.shape());
+	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	gemmt_imp(
 		backend,
 		dst.as_dyn_mut().as_dyn_stride_mut(),

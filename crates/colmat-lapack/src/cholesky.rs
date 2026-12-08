@@ -73,6 +73,7 @@
 //!   tests for its native `f64` and `c64`; the two agree on this repository's scalars.
 
 use colmat_base::mat::{MatMut, MatRef};
+use colmat_base::workspace::{ScratchReq, take_region};
 use colmat_base::{Accum, Conj, Par, ParShape};
 use colmat_primitives::backend::{Backend, GemmtCall, PotrfLeafCall, TrsmCall};
 use colmat_primitives::gemmt::gemmt_scratch;
@@ -80,7 +81,7 @@ use colmat_primitives::potrf::{NonPositivePivot, Regularization};
 use colmat_primitives::trsm::{Triangular, trsm_scratch, trsm_with_scratch};
 use colmat_traits::ComplexField;
 use colmat_traits::math_utils::*;
-use dyn_stack::{MemStack, StackReq};
+use dyn_stack::MemStack;
 use reborrow::*;
 
 pub use colmat_primitives::potrf::Regularization as LltRegularization;
@@ -155,13 +156,16 @@ fn level_block(n: usize, block: usize) -> usize {
 }
 
 /// The scratch of [`llt_in_place`] for an `n x n` column-major `a` of column stride `col_stride`
-/// on a `Par` of shape `par`, on `backend`.
+/// on a `Par` of shape `par`, on `backend`, in three classes ([`ScratchReq`], #79): the largest
+/// of its steps' (the leaves, the panel solves and the trailing updates run one after the
+/// other). The stack of [`llt_in_place`] holds it caller-backed on the degree of `par`
+/// ([`ScratchReq::caller_backed`]).
 pub fn llt_in_place_scratch<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	n: usize,
 	col_stride: isize,
 	par: ParShape,
-) -> StackReq {
+) -> ScratchReq {
 	let blocking = LltBlocking::of::<T>();
 	node_scratch(
 		backend,
@@ -180,9 +184,9 @@ fn node_scratch<T: ComplexField, B: Backend<T>>(
 	leaf: usize,
 	(rs, cs): (isize, isize),
 	par: ParShape,
-) -> StackReq {
+) -> ScratchReq {
 	if n == 0 {
-		return StackReq::EMPTY;
+		return ScratchReq::EMPTY;
 	}
 	if n <= leaf {
 		let plan = backend
@@ -190,7 +194,7 @@ fn node_scratch<T: ComplexField, B: Backend<T>>(
 		return backend.potrf_leaf_scratch(&plan);
 	}
 	let bs = level_block(n, block);
-	let mut req = StackReq::EMPTY;
+	let mut req = ScratchReq::EMPTY;
 	let mut j = 0;
 	while j < n {
 		let b = Ord::min(bs, n - j);
@@ -213,7 +217,9 @@ fn node_scratch<T: ComplexField, B: Backend<T>>(
 
 /// Factors the lower triangle of the `n x n` column-major `a` in place, `L·Lᴴ = A + E` (see the
 /// [module documentation](self)), on `backend` and the team of `par`, with all working memory
-/// taken from `stack`, which holds [`llt_in_place_scratch`] of `a`'s order and column stride.
+/// taken from `stack`, which holds [`llt_in_place_scratch`] of `a`'s order and column stride
+/// caller-backed on the degree of `par`
+/// ([`.caller_backed(par.degree())`](ScratchReq::caller_backed)).
 ///
 /// # Panics
 ///
@@ -229,12 +235,11 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 	let n = a.nrows();
 	equator::assert!(all(a.ncols() == n, a.row_stride() == 1));
 	let blocking = LltBlocking::of::<T>();
-	equator::assert!(stack.can_hold(llt_in_place_scratch(
-		backend,
-		n,
-		a.col_stride(),
-		par.shape(),
-	)));
+	let req = llt_in_place_scratch(backend, n, a.col_stride(), par.shape());
+	let width = par.degree().max(1);
+	equator::assert!(stack.can_hold(req.caller_backed(width)));
+	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
+	let stack = MemStack::new(region);
 	node(
 		backend,
 		a,
@@ -340,7 +345,7 @@ pub fn llt_solve_in_place_scratch<T: ComplexField, B: Backend<T>>(
 	k: usize,
 	strides: (isize, isize),
 	par: ParShape,
-) -> StackReq {
+) -> ScratchReq {
 	trsm_scratch(backend, Triangular::Lower, n, k, strides, par)
 		.or(trsm_scratch(backend, Triangular::Upper, n, k, strides, par))
 }
@@ -348,7 +353,7 @@ pub fn llt_solve_in_place_scratch<T: ComplexField, B: Backend<T>>(
 /// Solves `A·X = B` in place for `A = L·Lᴴ`, with `l` the factor of [`llt_in_place`] (its
 /// lower triangle; the entries above the diagonal are not read): `rhs ← (L·Lᴴ)⁻¹·rhs`, on
 /// `backend` and the team of `par`, with all working memory taken from `stack`, which holds
-/// [`llt_solve_in_place_scratch`].
+/// [`llt_solve_in_place_scratch`] caller-backed on the degree of `par`.
 ///
 /// # Panics
 ///
@@ -363,13 +368,18 @@ pub fn llt_solve_in_place<T: ComplexField, B: Backend<T>>(
 ) {
 	let n = l.nrows();
 	equator::assert!(all(l.ncols() == n, rhs.nrows() == n));
-	equator::assert!(stack.can_hold(llt_solve_in_place_scratch(
-		backend,
-		n,
-		rhs.ncols(),
-		(rhs.row_stride(), rhs.col_stride()),
-		par.shape(),
-	)));
+	equator::assert!(
+		stack.can_hold(
+			llt_solve_in_place_scratch(
+				backend,
+				n,
+				rhs.ncols(),
+				(rhs.row_stride(), rhs.col_stride()),
+				par.shape(),
+			)
+			.caller_backed(par.degree().max(1))
+		)
+	);
 	let mut rhs = rhs;
 	let mut par = par;
 	trsm_with_scratch(

@@ -1,6 +1,7 @@
 //! The native backend ([`NativeBackend`]) and its plan.
 
 use colmat_base::mat::{MatMut, MatRef};
+use colmat_base::workspace::ScratchReq;
 use colmat_base::{Accum, Conj, Par, ParShape, c32, c64};
 use colmat_primitives::gemmt::{
 	RecursivePlan, recursive_scratch, run_recursive,
@@ -275,7 +276,7 @@ macro_rules! native {
 
 			/// The packing memory of one packed call per tile of the plan's team split; empty
 			/// for the `nano-gemm` range and under Miri.
-			fn gemm_scratch(&self, plan: &GemmPlan) -> StackReq {
+			fn gemm_scratch(&self, plan: &GemmPlan, _: usize) -> ScratchReq {
 				native_scratch::<$ty>(plan)
 			}
 
@@ -327,7 +328,7 @@ macro_rules! native {
 
 			/// The recursion's products, or the packing memory of one `t4a-private-gemm-x86`
 			/// call per part of the triangle.
-			fn gemmt_scratch(&self, plan: &GemmtPlan) -> StackReq {
+			fn gemmt_scratch(&self, plan: &GemmtPlan) -> ScratchReq {
 				native_gemmt_scratch::<$ty>(plan)
 			}
 
@@ -379,7 +380,7 @@ macro_rules! native {
 			}
 
 			/// The products of the recursion and its staging buffers.
-			fn trsm_scratch(&self, plan: &SolvePlan) -> StackReq {
+			fn trsm_scratch(&self, plan: &SolvePlan) -> ScratchReq {
 				solve_scratch::<$ty, _>(self, plan)
 			}
 
@@ -413,7 +414,7 @@ macro_rules! native {
 			}
 
 			/// The square roots of the pivots and the staging buffer.
-			fn potrf_leaf_scratch(&self, plan: &LeafPlan) -> StackReq {
+			fn potrf_leaf_scratch(&self, plan: &LeafPlan) -> ScratchReq {
 				leaf_scratch::<$ty>(plan)
 			}
 
@@ -454,8 +455,8 @@ macro_rules! native {
 
 			/// Empty: a swap moves elements in place.
 			#[inline]
-			fn swap_rows_scratch(&self, _: &SwapPlan) -> StackReq {
-				StackReq::EMPTY
+			fn swap_rows_scratch(&self, _: &SwapPlan) -> ScratchReq {
+				ScratchReq::EMPTY
 			}
 
 			#[inline]
@@ -491,7 +492,7 @@ macro_rules! native {
 			}
 
 			/// The staging buffer of a row-major panel.
-			fn lu_leaf_scratch(&self, plan: &LuLeafPlan) -> StackReq {
+			fn lu_leaf_scratch(&self, plan: &LuLeafPlan) -> ScratchReq {
 				lu_leaf_scratch::<$ty>(plan)
 			}
 
@@ -615,7 +616,7 @@ fn native_ns_per_mac<T: Native>() -> f64 {
 }
 
 /// [`Backend::gemm_scratch`] of a native type.
-fn native_scratch<T: Native>(plan: &GemmPlan) -> StackReq {
+fn native_scratch<T: Native>(plan: &GemmPlan) -> ScratchReq {
 	let k = plan.call().k;
 	match plan.path {
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
@@ -628,7 +629,7 @@ fn native_scratch<T: Native>(plan: &GemmPlan) -> StackReq {
 		GemmPath::T4aGemm => split_product_scratch(&plan.tiles, |r, c| {
 			gemm::gemm_scratch::<T>(r, c, k, gemm::Parallelism::None)
 		}),
-		_ => StackReq::EMPTY,
+		_ => ScratchReq::EMPTY,
 	}
 }
 
@@ -857,7 +858,7 @@ fn x86_gemmt_part_bytes<T: Native>(plan: &GemmtPlan) -> usize {
 }
 
 /// [`Backend::gemmt_scratch`] of a native type.
-fn native_gemmt_scratch<T: Native>(plan: &GemmtPlan) -> StackReq
+fn native_gemmt_scratch<T: Native>(plan: &GemmtPlan) -> ScratchReq
 where
 	NativeBackend: Backend<T>,
 {
@@ -866,8 +867,8 @@ where
 			recursive_scratch::<T, _>(&NativeBackend, &plan.recursive)
 		},
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
-		GemmtPath::X86Avx2 | GemmtPath::X86Avx512 => StackReq::new::<u8>(
-			x86_gemmt_part_bytes::<T>(plan).saturating_mul(plan.parts),
+		GemmtPath::X86Avx2 | GemmtPath::X86Avx512 => ScratchReq::per_member(
+			StackReq::new::<u8>(x86_gemmt_part_bytes::<T>(plan)),
 		),
 		#[cfg(not(all(target_arch = "x86_64", feature = "std")))]
 		GemmtPath::X86Avx2 | GemmtPath::X86Avx512 => {
@@ -1014,10 +1015,30 @@ fn x86_gemmt_run<T: Native>(
 	if m == 0 {
 		return;
 	}
+	// one `per_member` slot per part: the parts run at once, part `i` on participant `i`
+	let req = ScratchReq::per_member(StackReq::new::<u8>(
+		x86_gemmt_part_bytes::<T>(plan),
+	));
+	let slots = stack.map(|stack| {
+		colmat_base::workspace::CallerBacked::split(
+			stack,
+			&req,
+			plan.parts.max(1),
+		)
+	});
 	if plan.parts <= 1 {
 		let _ = par;
 		return x86_tile(
-			instr, true, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, stack,
+			instr,
+			true,
+			dst,
+			accum,
+			lhs,
+			conj_lhs,
+			rhs,
+			conj_rhs,
+			alpha,
+			slots.map(|slots| MemStack::new(slots.members)),
 		);
 	}
 	#[cfg(feature = "threadteam")]
@@ -1027,12 +1048,14 @@ fn x86_gemmt_run<T: Native>(
 			unreachable!("a plan of several parts is made for a team")
 		};
 		let (n, k) = (dst.ncols(), call.k);
-		let bytes = x86_gemmt_part_bytes::<T>(plan);
 		let parts = plan.parts;
-		let buf = stack.map(|stack| {
-			let (buf, _) = stack.make_aligned_uninit::<u8>(bytes * parts, 1);
-			SharedPtr(buf.as_mut_ptr())
-		});
+		let (buf, bytes) = match slots {
+			Some(slots) => (
+				Some(SharedPtr(slots.members.as_mut_ptr())),
+				slots.slot_bytes,
+			),
+			None => (None, 0),
+		};
 		let (drs, dcs) = (dst.row_stride(), dst.col_stride());
 		let (lrs, lcs) = (lhs.row_stride(), lhs.col_stride());
 		let (rrs, rcs) = (rhs.row_stride(), rhs.col_stride());
@@ -1050,8 +1073,9 @@ fn x86_gemmt_run<T: Native>(
 			// the views, whose elements are valid at every in-bounds index with their strides.
 			// The parts are disjoint column ranges of `dst` (`lower_area_split` is
 			// nondecreasing), `dst` was borrowed mutably for the section, and `lhs` and `rhs`
-			// are only read. Each part's packing memory is its own `bytes` of the buffer taken
-			// from `stack` for the section.
+			// are only read. Each part's packing memory is its own `per_member` slot, `bytes`
+			// of the slots taken from `stack` for the section (`CallerBacked::split` at
+			// `parts`, so `i < parts` slots fit).
 			unsafe {
 				let dst = MatMut::<T, usize, usize>::from_raw_parts_mut(
 					dptr.get().wrapping_offset(c0 as isize * (drs + dcs)),

@@ -4,7 +4,7 @@
 //! The residual bound and the triangles are described in the [suite's
 //! documentation](crate::conformance).
 
-use super::{Rng, Scalar, abs};
+use super::{Rng, Scalar, abs, trsm_stack};
 use crate::backend::{Backend, TrsmCall};
 use crate::trsm::{Triangular, trsm_scratch, trsm_with_scratch};
 use crate::{Conj, Mat, Par, ParShape};
@@ -305,7 +305,7 @@ fn check<T: Scalar, B: Backend<T>>(
 			);
 			let plan = backend.trsm_plan(call, ParShape::Seq);
 			if entry == Entry::Run {
-				let mut buf = MemBuffer::new(backend.trsm_scratch(&plan));
+				let mut buf = MemBuffer::new(trsm_stack(backend, &plan));
 				backend.trsm_run(
 					&plan,
 					a.view(),
@@ -319,14 +319,10 @@ fn check<T: Scalar, B: Backend<T>>(
 			}
 		},
 		Entry::Driver => {
-			let mut buf = MemBuffer::new(trsm_scratch(
-				backend,
-				triangular,
-				n,
-				k,
-				lb,
-				ParShape::Seq,
-			));
+			let mut buf = MemBuffer::new(
+				trsm_scratch(backend, triangular, n, k, lb, ParShape::Seq)
+					.caller_backed(1),
+			);
 			trsm_with_scratch(
 				backend,
 				a.view(),
@@ -561,7 +557,7 @@ pub fn trsm_plan_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
 				"{call:?} {par:?}: two estimates of one plan differ"
 			);
 			assert!(
-				backend.trsm_scratch(&p) == backend.trsm_scratch(&p),
+				trsm_stack(backend, &p) == trsm_stack(backend, &p),
 				"{call:?} {par:?}: two scratch queries of one plan differ"
 			);
 		}
@@ -603,14 +599,17 @@ fn team_trsm<T: Scalar, B: Backend<T>>(
 	let triangular = Triangular::Lower;
 	let go = |par: Par<'_>| {
 		if stacked {
-			let mut mem = MemBuffer::new(trsm_scratch(
-				backend,
-				triangular,
-				n,
-				k,
-				(x.row_stride(), x.col_stride()),
-				par.shape(),
-			));
+			let mut mem = MemBuffer::new(
+				trsm_scratch(
+					backend,
+					triangular,
+					n,
+					k,
+					(x.row_stride(), x.col_stride()),
+					par.shape(),
+				)
+				.caller_backed(par.degree()),
+			);
 			trsm_with_scratch(
 				backend,
 				a,
@@ -790,7 +789,7 @@ pub fn trsm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 	               par: Par<'_>| {
 		let mut b = before.as_ref().subrows(0, order).to_owned();
 		let mut t = before.as_ref().subrows(0, order).transpose().to_owned();
-		let req = backend.trsm_scratch(plan);
+		let req = trsm_stack(backend, plan);
 		let mut buf = MemBuffer::new(req);
 		let len = if empty { 0 } else { req.size_bytes() };
 		let tri = a.as_ref().submatrix(0, 0, order, order).as_dyn_stride();
@@ -858,7 +857,7 @@ pub fn trsm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 	for &width in widths {
 		let run = |par: Par<'_>| {
 			let plan = backend.trsm_plan(call, par.shape());
-			if backend.trsm_scratch(&plan).size_bytes() == 0 {
+			if trsm_stack(backend, &plan).size_bytes() == 0 {
 				return None;
 			}
 			Some(attempt(&plan, n, true, false, par))

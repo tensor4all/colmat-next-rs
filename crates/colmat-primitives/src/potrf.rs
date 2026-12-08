@@ -61,6 +61,7 @@ use crate::mat::MatMut;
 use crate::utils::bound::{Dim, IdxInc};
 use crate::utils::simd::{P, SimdCtx, SimdOps, dispatch};
 use crate::{ContiguousFwd, Par, ParShape};
+use colmat_base::workspace::{CallerBacked, ScratchReq};
 use colmat_traits::math_utils::*;
 use colmat_traits::pulp::{Simd, WithSimd};
 use colmat_traits::{ComplexField, SimdField, SimdLayout};
@@ -220,18 +221,19 @@ pub fn staged_stride<T>(n: usize) -> usize {
 }
 
 /// The scratch of [`run_leaf`] under `plan`: the square roots of the pivots, and the staging
-/// buffer when the plan stages.
-pub fn leaf_scratch<T: ComplexField>(plan: &LeafPlan) -> StackReq {
+/// buffer when the plan stages, as `per_member`: the leaf runs on one participant, which fills
+/// both before it reads them (#79).
+pub fn leaf_scratch<T: ComplexField>(plan: &LeafPlan) -> ScratchReq {
 	let n = plan.call.n;
 	if n == 0 {
-		return StackReq::EMPTY;
+		return ScratchReq::EMPTY;
 	}
 	let roots = StackReq::new::<T::Real>(n);
-	if plan.stage {
+	ScratchReq::per_member(if plan.stage {
 		roots.and(StackReq::new::<T>(staged_stride::<T>(n) * n))
 	} else {
 		roots
-	}
+	})
 }
 
 /// The leaf as `plan` says, without its checks: `a`'s lower triangle factored in place, the
@@ -240,14 +242,16 @@ pub fn leaf_scratch<T: ComplexField>(plan: &LeafPlan) -> StackReq {
 ///
 /// # Panics
 ///
-/// When `stack` cannot hold [`leaf_scratch`], before `a` is written.
+/// When `stack` cannot hold the caller-backed [`leaf_scratch`] (one participant), before `a`
+/// is written.
 pub fn run_leaf<T: ComplexField>(
 	plan: &LeafPlan,
 	a: MatMut<'_, T, usize, usize>,
 	regularization: Regularization<T::Real>,
 	stack: &mut MemStack,
 ) -> Result<LeafInfo, NonPositivePivot> {
-	equator::assert!(stack.can_hold(leaf_scratch::<T>(plan)));
+	let stack = CallerBacked::split(stack, &leaf_scratch::<T>(plan), 1).members;
+	let stack = MemStack::new(stack);
 	let n = a.nrows();
 	if n == 0 {
 		return Ok(LeafInfo { regularized: 0 });

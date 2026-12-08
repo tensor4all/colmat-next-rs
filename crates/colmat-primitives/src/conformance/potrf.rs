@@ -4,7 +4,7 @@
 //! The residual bound and the matrices are described in the [suite's
 //! documentation](crate::conformance).
 
-use super::{Rng, Scalar, abs};
+use super::{Rng, Scalar, abs, potrf_leaf_stack};
 use crate::backend::{Backend, PotrfLeafCall};
 use crate::potrf::{LeafInfo, NonPositivePivot, Regularization, potrf_leaf};
 use crate::{Mat, Par, ParShape};
@@ -185,7 +185,7 @@ fn factor<T: Scalar, B: Backend<T>>(
 	let r = match entry {
 		Entry::Run => {
 			let plan = backend.potrf_leaf_plan(call, ParShape::Seq);
-			let mut buf = MemBuffer::new(backend.potrf_leaf_scratch(&plan));
+			let mut buf = MemBuffer::new(potrf_leaf_stack(backend, &plan));
 			backend.potrf_leaf_run(
 				&plan,
 				view,
@@ -538,8 +538,7 @@ pub fn potrf_leaf_plan_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
 				"{call:?} {par:?}: two estimates of one plan differ"
 			);
 			assert!(
-				backend.potrf_leaf_scratch(&p)
-					== backend.potrf_leaf_scratch(&p),
+				potrf_leaf_stack(backend, &p) == potrf_leaf_stack(backend, &p),
 				"{call:?} {par:?}: two scratch queries of one plan differ"
 			);
 		}
@@ -581,7 +580,7 @@ pub fn potrf_leaf_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 			.submatrix(0, 0, order, order)
 			.transpose()
 			.to_owned();
-		let req = backend.potrf_leaf_scratch(plan);
+		let req = potrf_leaf_stack(backend, plan);
 		let mut buf = MemBuffer::new(req);
 		let len = if empty { 0 } else { req.size_bytes() };
 		let r = catch_unwind(AssertUnwindSafe(|| {
@@ -639,7 +638,7 @@ pub fn potrf_leaf_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 	assert!(panicked && unchanged(&a), "{name}: a view of another order");
 	let (panicked, a) = attempt(&plan, n, false, true, Par::Seq);
 	assert!(panicked && unchanged(&a), "{name}: a view of other strides");
-	if backend.potrf_leaf_scratch(&plan).size_bytes() != 0 {
+	if potrf_leaf_stack(backend, &plan).size_bytes() != 0 {
 		let (panicked, a) = attempt(&plan, n, true, false, Par::Seq);
 		assert!(
 			panicked && unchanged(&a),

@@ -1,7 +1,7 @@
 //! The checks of the triangular-output product ([`Backend::gemmt_run`], #66), in the form of the
 //! matrix product's.
 
-use super::{Rng, Scalar, abs, reference};
+use super::{Rng, Scalar, abs, gemmt_stack, reference};
 use crate::backend::{Backend, GemmtCall};
 use crate::gemmt::{Triangle, gemmt_scratch, gemmt_with_scratch};
 use crate::{Accum, Conj, Mat, Par, ParShape};
@@ -82,7 +82,7 @@ fn check<T: Scalar, B: Backend<T>>(
 	match entry {
 		Entry::Run => {
 			let plan = plan();
-			let mut buf = MemBuffer::new(backend.gemmt_scratch(&plan));
+			let mut buf = MemBuffer::new(gemmt_stack(backend, &plan));
 			backend.gemmt_run(
 				&plan,
 				dst.view_mut(),
@@ -108,13 +108,16 @@ fn check<T: Scalar, B: Backend<T>>(
 			Par::Seq,
 		),
 		Entry::Driver => {
-			let mut buf = MemBuffer::new(gemmt_scratch(
-				backend,
-				n,
-				k,
-				triangle.is_strict(),
-				ParShape::Seq,
-			));
+			let mut buf = MemBuffer::new(
+				gemmt_scratch(
+					backend,
+					n,
+					k,
+					triangle.is_strict(),
+					ParShape::Seq,
+				)
+				.caller_backed(1),
+			);
 			gemmt_with_scratch(
 				backend,
 				dst.view_mut(),
@@ -325,7 +328,7 @@ pub fn gemmt_plan_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
 				"{call:?} {par:?}: two estimates of one plan differ"
 			);
 			assert!(
-				backend.gemmt_scratch(&p) == backend.gemmt_scratch(&p),
+				gemmt_stack(backend, &p) == gemmt_stack(backend, &p),
 				"{call:?} {par:?}: two scratch queries of one plan differ"
 			);
 		}
@@ -359,13 +362,10 @@ fn team_gemmt<T: Scalar, B: Backend<T>>(
 	let mut dst = Mat::<T>::zeros(n, n);
 	let mut go = |par: Par<'_>| {
 		if stacked {
-			let mut buf = MemBuffer::new(gemmt_scratch(
-				backend,
-				n,
-				k,
-				false,
-				par.shape(),
-			));
+			let mut buf = MemBuffer::new(
+				gemmt_scratch(backend, n, k, false, par.shape())
+					.caller_backed(par.degree()),
+			);
 			gemmt_with_scratch(
 				backend,
 				&mut dst,
@@ -521,7 +521,7 @@ pub fn gemmt_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 		|plan: &B::GemmtPlan, order: usize, empty: bool, par: Par<'_>| {
 			let mut dst =
 				before.as_ref().submatrix(0, 0, order, order).to_owned();
-			let req = backend.gemmt_scratch(plan);
+			let req = gemmt_stack(backend, plan);
 			let mut buf = MemBuffer::new(req);
 			let len = if empty { 0 } else { req.size_bytes() };
 			let lhs = a.as_ref().subrows(0, order);
@@ -579,7 +579,7 @@ pub fn gemmt_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 	for &width in widths {
 		let run = |par: Par<'_>| {
 			let plan = backend.gemmt_plan(call, par.shape());
-			if backend.gemmt_scratch(&plan).size_bytes() == 0 {
+			if gemmt_stack(backend, &plan).size_bytes() == 0 {
 				return None;
 			}
 			Some(attempt(&plan, n, true, par))

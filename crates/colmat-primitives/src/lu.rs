@@ -81,6 +81,7 @@ use crate::mat::MatMut;
 use crate::swap::{is_row_major, swap_seq};
 use crate::utils::simd::{P, dispatch};
 use crate::{ContiguousFwd, Par, ParShape};
+use colmat_base::workspace::{CallerBacked, ScratchReq};
 use colmat_traits::math_utils::*;
 use colmat_traits::pulp::{Simd, WithSimd};
 use colmat_traits::{ComplexField, Precision, SimdField, SimdLayout};
@@ -204,13 +205,17 @@ pub fn leaf_macs(m: usize, w: usize) -> usize {
 }
 
 /// The scratch of [`run_lu_leaf`] under `plan`: the column-major staging buffer of `m x w`
-/// elements when the plan stages, nothing otherwise.
-pub fn lu_leaf_scratch<T: ComplexField>(plan: &LuLeafPlan) -> StackReq {
+/// elements when the plan stages, nothing otherwise, as `per_member`: the leaf runs on one
+/// participant, which writes the buffer first (#79).
+pub fn lu_leaf_scratch<T: ComplexField>(plan: &LuLeafPlan) -> ScratchReq {
 	if plan.stage {
 		let LuLeafCall { m, start, end, .. } = plan.call;
-		StackReq::new_aligned::<T>(m * (end - start), STAGING_ALIGN)
+		ScratchReq::per_member(StackReq::new_aligned::<T>(
+			m * (end - start),
+			STAGING_ALIGN,
+		))
 	} else {
-		StackReq::EMPTY
+		ScratchReq::EMPTY
 	}
 }
 
@@ -224,7 +229,8 @@ pub fn lu_leaf_scratch<T: ComplexField>(plan: &LuLeafPlan) -> StackReq {
 ///
 /// # Panics
 ///
-/// When `stack` cannot hold [`lu_leaf_scratch`], before `a` is written.
+/// When `stack` cannot hold the caller-backed [`lu_leaf_scratch`] (one participant), before `a`
+/// is written.
 pub fn run_lu_leaf<T: ComplexField>(
 	plan: &LuLeafPlan,
 	a: MatMut<'_, T, usize, usize>,
@@ -239,7 +245,9 @@ pub fn run_lu_leaf<T: ComplexField>(
 		&mut [usize],
 	) -> usize,
 ) -> usize {
-	equator::assert!(stack.can_hold(lu_leaf_scratch::<T>(plan)));
+	let stack =
+		CallerBacked::split(stack, &lu_leaf_scratch::<T>(plan), 1).members;
+	let stack = MemStack::new(stack);
 	let w = end - start;
 	if w == 0 {
 		return 0;

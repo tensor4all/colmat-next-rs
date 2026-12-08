@@ -188,7 +188,148 @@ pub fn for_each_child<P: Producer>(
 	}
 	let jobs = n_jobs.max(1).min(len).min(team.size().get());
 	note_split(jobs);
-	deal(team, producer, len, jobs, &f)
+	deal(team, producer, len, jobs, 0, &|item, _, child| {
+		f(item, child)
+	})
+}
+
+/// [`for_each_child`] whose closure also receives a part of `scratch` of its own: the block of
+/// items one participant walks gets `part_bytes(width)` bytes, `width` being the participants
+/// of its sub-team, and hands them to each of its items in turn.
+///
+/// The parts are laid out one after the other in the order of the blocks, so they never
+/// overlap; they add up to at most [`dealt_bytes`] of the same arguments.
+///
+/// # Panics
+///
+/// When `scratch` is shorter than [`dealt_bytes`], before any item runs.
+#[track_caller]
+pub fn for_each_child_with_scratch<P: Producer>(
+	team: TeamExec<'_>,
+	n_jobs: usize,
+	producer: P,
+	scratch: &mut [core::mem::MaybeUninit<u8>],
+	part_bytes: impl Sync + Fn(usize) -> usize,
+	f: impl Sync + for<'c> Fn(P::Item, TeamExec<'c>, &mut dyn_stack::MemStack),
+) {
+	let len = producer.len();
+	if len == 0 {
+		return;
+	}
+	let size = team.size().get();
+	let jobs = n_jobs.max(1).min(len).min(size);
+	let flat = flat_fits::<P>();
+	let total = blocks_bytes(size, jobs, flat, &part_bytes);
+	equator::assert!(total <= scratch.len());
+	note_split(jobs);
+	/// The base of the parts, handed to the participants.
+	struct Base(*mut core::mem::MaybeUninit<u8>);
+	// SAFETY: each block takes the bytes at its own offset (`block_part`), disjoint from every
+	// other block's, and a block is walked by one participant, one item after the other.
+	unsafe impl Sync for Base {}
+	impl Base {
+		/// The pointer, through `&self`, so that a closure captures the whole `Base` (which is
+		/// `Sync`) and not its field.
+		fn get(&self) -> *mut core::mem::MaybeUninit<u8> {
+			self.0
+		}
+	}
+	let base = Base(scratch.as_mut_ptr());
+	deal(team, producer, len, jobs, 0, &|item, c, child| {
+		let (offset, bytes) = block_part(size, jobs, c, flat, &part_bytes);
+		// SAFETY: `offset + bytes <= total <= scratch.len()` (`blocks_bytes` adds the parts
+		// `block_part` returns); block `c` runs once, on one participant that walks its items
+		// in turn, so this borrow ends before the next item's and no other block's overlaps it.
+		let part = unsafe {
+			core::slice::from_raw_parts_mut(base.get().add(offset), bytes)
+		};
+		f(item, child, dyn_stack::MemStack::new(part))
+	})
+}
+
+/// Whether [`deal`] forks the blocks of a producer of type `P` at once (up to [`FLAT_JOBS`]).
+fn flat_fits<P>() -> bool {
+	core::mem::size_of::<Option<P>>() <= FLAT_BYTES
+}
+
+/// The bytes the parts of [`for_each_child_with_scratch`] add up to, for `len` items over
+/// `n_jobs` on a team of `size`.
+pub fn dealt_bytes<P: Producer>(
+	size: usize,
+	n_jobs: usize,
+	len: usize,
+	part_bytes: impl Fn(usize) -> usize,
+) -> usize {
+	if len == 0 {
+		return 0;
+	}
+	let size = size.max(1);
+	let jobs = n_jobs.max(1).min(len).min(size);
+	blocks_bytes(size, jobs, flat_fits::<P>(), &part_bytes)
+}
+
+/// The participants of each block [`deal`] runs, as it splits a team of `size` into `jobs`
+/// blocks: `jobs` at once by an even fork (threadteam's `Plan::Even`, the shares of
+/// `par_split_indices`), or two halves first. Returns the bytes of the parts of blocks
+/// `0..jobs` (`part_bytes` of each width) added up.
+fn blocks_bytes(
+	size: usize,
+	jobs: usize,
+	flat: bool,
+	part_bytes: &impl Fn(usize) -> usize,
+) -> usize {
+	use super::thread::par_split_indices;
+	if jobs <= 1 {
+		return part_bytes(size);
+	}
+	if jobs <= FLAT_JOBS && flat {
+		let (q, r) = (size / jobs, size % jobs);
+		let wide = if r > 0 { part_bytes(q + 1) } else { 0 };
+		return wide
+			.saturating_mul(r)
+			.saturating_add(part_bytes(q).saturating_mul(jobs - r));
+	}
+	let left = jobs / 2;
+	let (left_size, _) = par_split_indices(size, left, jobs);
+	blocks_bytes(left_size, left, flat, part_bytes).saturating_add(
+		blocks_bytes(size - left_size, jobs - left, flat, part_bytes),
+	)
+}
+
+/// The offset and the bytes of block `c`'s part, of the layout [`blocks_bytes`] adds up.
+fn block_part(
+	size: usize,
+	jobs: usize,
+	c: usize,
+	flat: bool,
+	part_bytes: &impl Fn(usize) -> usize,
+) -> (usize, usize) {
+	use super::thread::par_split_indices;
+	if jobs <= 1 {
+		return (0, part_bytes(size));
+	}
+	if jobs <= FLAT_JOBS && flat {
+		let (q, r) = (size / jobs, size % jobs);
+		let wide = c.min(r);
+		let offset = if r > 0 { part_bytes(q + 1) * wide } else { 0 }
+			+ part_bytes(q) * (c - wide);
+		return (offset, part_bytes(par_split_indices(size, c, jobs).1));
+	}
+	let left = jobs / 2;
+	let (left_size, _) = par_split_indices(size, left, jobs);
+	if c < left {
+		block_part(left_size, left, c, flat, part_bytes)
+	} else {
+		let front = blocks_bytes(left_size, left, flat, part_bytes);
+		let (offset, bytes) = block_part(
+			size - left_size,
+			jobs - left,
+			c - left,
+			flat,
+			part_bytes,
+		);
+		(front + offset, bytes)
+	}
 }
 
 /// Blocks a single fork deals out of an inline array: up to this many, and only while the array
@@ -214,21 +355,23 @@ impl<P> Piece<P> {
 }
 
 /// Runs the `len` items of `producer` as `jobs` contiguous blocks (the boundaries of
-/// `par_split_indices`), block `c` on the leader of the `c`-th part of `team`.
-fn deal<P: Producer, F: Sync + for<'c> Fn(P::Item, TeamExec<'c>)>(
+/// `par_split_indices`), block `c` on the leader of the `c`-th part of `team`; `f` receives the
+/// index of the block, counted from `first`.
+fn deal<P: Producer, F: Sync + for<'c> Fn(P::Item, usize, TeamExec<'c>)>(
 	mut team: TeamExec<'_>,
 	producer: P,
 	len: usize,
 	jobs: usize,
+	first: usize,
 	f: &F,
 ) {
 	if jobs <= 1 {
 		for item in producer.into_items() {
-			f(item, team.reborrow());
+			f(item, first, team.reborrow());
 		}
 		return;
 	}
-	if jobs <= FLAT_JOBS && core::mem::size_of::<Option<P>>() <= FLAT_BYTES {
+	if jobs <= FLAT_JOBS && flat_fits::<P>() {
 		let mut pieces: [Piece<P>; FLAT_JOBS] =
 			core::array::from_fn(|_| Piece(UnsafeCell::new(None)));
 		let mut rest = producer;
@@ -245,7 +388,7 @@ fn deal<P: Producer, F: Sync + for<'c> Fn(P::Item, TeamExec<'c>)>(
 			// piece is taken once, by one thread
 			let piece = unsafe { pieces[c].take() };
 			for item in piece.into_items() {
-				f(item, child.reborrow());
+				f(item, first + c, child.reborrow());
 			}
 		});
 		return;
@@ -266,9 +409,9 @@ fn deal<P: Producer, F: Sync + for<'c> Fn(P::Item, TeamExec<'c>)>(
 		// taken once, by one thread
 		let half = unsafe { halves[c].take() };
 		if c == 0 {
-			deal(child, half, left_len, left, f)
+			deal(child, half, left_len, left, first, f)
 		} else {
-			deal(child, half, len - left_len, jobs - left, f)
+			deal(child, half, len - left_len, jobs - left, first + left, f)
 		}
 	})
 	.expect("two non-empty parts within the team");

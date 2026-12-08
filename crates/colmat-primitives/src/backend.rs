@@ -20,10 +20,12 @@
 //!   `dst ← dst + α·conj?(lhs)·conj?(rhs)` for [`Accum::Add`]; with `Replace`, `dst` is not read;
 //! - [`Backend::gemm_run`] runs exactly the [`Backend::gemm_plan`] it is given: the plan was made
 //!   for the views' shape and for the [`ParShape`] of `par`, and `gemm_run` panics before it
-//!   writes when either differs; `stack` holds at least [`Backend::gemm_scratch`] of that plan,
-//!   and the call allocates nothing beyond it; [`Backend::gemm_run_alloc`] finds its memory
-//!   itself and may allocate;
-//! - the call runs on the participants of `par` only, and starts no thread of its own;
+//!   writes when either differs; [`Backend::gemm_run_alloc`] finds its memory itself and may
+//!   allocate;
+//! - the call runs on at most the plan's estimate width of the participants of `par`
+//!   ([`Estimate::width`], at most the degree of `par`), and starts no thread of its own;
+//! - `stack` holds the caller-backed scratch of the plan at that width (see "Scratch" below),
+//!   and the call allocates nothing beyond it;
 //! - the same plan, views and team width give the same bits on every call (#53).
 //!
 //! The conformance suite (`conformance`, feature `conformance`) checks this contract on a
@@ -46,14 +48,30 @@
 //! cannot disagree. A plan is a pure function of its inputs on one host, which is what the
 //! run-to-run reproducibility of a product rests on (#53). Its type is the backend's own.
 //!
+//! # Scratch
+//!
+//! Each family's scratch query returns a [`ScratchReq`]: what one invocation of the plan takes
+//! once (`shared`), once per L3 domain (`per_domain`, empty until GEMM's team-driven entry) and
+//! once per participant (`per_member`), as `tensor4all-meta`
+//! `docs/design/numa-workspace-v1.md` §6.1 specifies and #79 agreed (stage 1, proposed in this
+//! trial). The runs keep their `stack` and take every class from it, the caller-backed route of
+//! §6.3: `stack` holds
+//! [`scratch.caller_backed(width)`](colmat_base::workspace::ScratchReq::caller_backed) with
+//! `width` the plan's [`Estimate::width`], and the run cuts it into `shared`, `per_domain` once,
+//! then one `per_member` slot per participant ([`CallerBacked`]). A participant uses its own slot
+//! only, and the tiles it runs one after the other reuse it. A larger width serves too.
+//!
+//! [`CallerBacked`]: colmat_base::workspace::CallerBacked
+//!
 //! The trait makes no stability promise until Cholesky, LU and QR run on it (#54, stage 4):
 //! adding a primitive breaks the backends of third parties (§11.5).
 
 use crate::potrf::{LeafInfo, NonPositivePivot, Regularization};
 use colmat_base::mat::{MatMut, MatRef};
+use colmat_base::workspace::ScratchReq;
 use colmat_base::{Accum, Conj, Par, ParShape};
 use colmat_traits::ComplexField;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use dyn_stack::{MemBuffer, MemStack};
 
 /// The call a matrix-product plan is made for: an `m x n` product of depth `k`.
 ///
@@ -308,8 +326,19 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
 	fn gemm_plan(&self, call: GemmCall, par: ParShape) -> Self::GemmPlan;
 
-	/// The scratch [`Backend::gemm_run`] needs for `plan`.
-	fn gemm_scratch(&self, plan: &Self::GemmPlan) -> StackReq;
+	/// The scratch [`Backend::gemm_run`] needs for `plan`, in three classes ([`ScratchReq`],
+	/// spec §6.1).
+	///
+	/// `max_domain_width` is the largest number of the region's participants that share one L3
+	/// domain. It sizes `per_domain` once GEMM's team-driven entry lands
+	/// (`docs/design/numa-workspace-v1.md` §5); until then `per_domain` is empty and the
+	/// argument has no effect. On the caller-backed route the participants are one domain, so a
+	/// driver passes the plan's width (#79).
+	fn gemm_scratch(
+		&self,
+		plan: &Self::GemmPlan,
+		max_domain_width: usize,
+	) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
 	fn gemm_estimate(&self, plan: &Self::GemmPlan) -> Estimate;
@@ -319,7 +348,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	/// # Panics
 	///
 	/// When the views are not of `plan`'s call, or `par` is not of its parallelism; when
-	/// `stack` cannot hold [`Backend::gemm_scratch`] of `plan`. Each before `dst` is written.
+	/// `stack` cannot hold the caller-backed
+	/// [`Backend::gemm_scratch`] of `plan` at its width. Each before `dst` is written.
 	#[allow(clippy::too_many_arguments)]
 	fn gemm_run(
 		&self,
@@ -341,8 +371,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	/// its memory between calls (in thread-locals, say) instead of having it allocated for every
 	/// call. It may allocate; otherwise the contract is that of [`Backend::gemm_run`].
 	///
-	/// The default allocates [`Backend::gemm_scratch`] (nothing when it is empty) and calls
-	/// [`Backend::gemm_run`].
+	/// The default allocates the caller-backed [`Backend::gemm_scratch`] at the plan's width
+	/// (nothing when it is empty) and calls [`Backend::gemm_run`].
 	///
 	/// New in this trial (#34).
 	#[allow(clippy::too_many_arguments)]
@@ -358,7 +388,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		alpha: &T,
 		par: Par<'_>,
 	) {
-		let req = self.gemm_scratch(plan);
+		let width = self.gemm_estimate(plan).width;
+		let req = self.gemm_scratch(plan, width).caller_backed(width);
 		let mut empty = [];
 		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
 		let stack = match &mut buf {
@@ -382,8 +413,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
 	fn gemmt_plan(&self, call: GemmtCall, par: ParShape) -> Self::GemmtPlan;
 
-	/// The scratch [`Backend::gemmt_run`] needs for `plan`.
-	fn gemmt_scratch(&self, plan: &Self::GemmtPlan) -> StackReq;
+	/// The scratch [`Backend::gemmt_run`] needs for `plan`, in three classes ([`ScratchReq`]).
+	fn gemmt_scratch(&self, plan: &Self::GemmtPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
 	fn gemmt_estimate(&self, plan: &Self::GemmtPlan) -> Estimate;
@@ -400,7 +431,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	/// # Panics
 	///
 	/// As [`Backend::gemm_run`]: when the views are not of `plan`'s call, or `par` is not of its
-	/// parallelism; when `stack` cannot hold [`Backend::gemmt_scratch`] of `plan`. Each before
+	/// parallelism; when `stack` cannot hold the caller-backed
+	/// [`Backend::gemmt_scratch`] of `plan` at its width. Each before
 	/// `dst` is written.
 	#[allow(clippy::too_many_arguments)]
 	fn gemmt_run(
@@ -419,7 +451,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 
 	/// [`Backend::gemmt_run`] with working memory the backend finds itself, as
 	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
-	/// [`Backend::gemmt_scratch`] (nothing when it is empty) and calls [`Backend::gemmt_run`].
+	/// the caller-backed [`Backend::gemmt_scratch`] at the plan's width (nothing when it is empty) and calls [`Backend::gemmt_run`].
 	#[allow(clippy::too_many_arguments)]
 	fn gemmt_run_alloc(
 		&self,
@@ -433,7 +465,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		alpha: &T,
 		par: Par<'_>,
 	) {
-		let req = self.gemmt_scratch(plan);
+		let req = self
+			.gemmt_scratch(plan)
+			.caller_backed(self.gemmt_estimate(plan).width);
 		let mut empty = [];
 		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
 		let stack = match &mut buf {
@@ -457,8 +491,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	/// The plan of `call` on a `Par` of shape `par`: a pure function of the two on this host.
 	fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> Self::TrsmPlan;
 
-	/// The scratch [`Backend::trsm_run`] needs for `plan`.
-	fn trsm_scratch(&self, plan: &Self::TrsmPlan) -> StackReq;
+	/// The scratch [`Backend::trsm_run`] needs for `plan`, in three classes ([`ScratchReq`]).
+	fn trsm_scratch(&self, plan: &Self::TrsmPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
 	fn trsm_estimate(&self, plan: &Self::TrsmPlan) -> Estimate;
@@ -474,7 +508,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	///
 	/// When the views are not of `plan`'s call (its order, its right-hand sides and the strides
 	/// of `rhs`), or `par` is not of its parallelism; when `stack` cannot hold
-	/// [`Backend::trsm_scratch`] of `plan`. Each before `rhs` is written.
+	/// the caller-backed [`Backend::trsm_scratch`] of `plan` at its width. Each before `rhs` is written.
 	fn trsm_run(
 		&self,
 		plan: &Self::TrsmPlan,
@@ -487,7 +521,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 
 	/// [`Backend::trsm_run`] with working memory the backend finds itself, as
 	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
-	/// [`Backend::trsm_scratch`] (nothing when it is empty) and calls [`Backend::trsm_run`].
+	/// the caller-backed [`Backend::trsm_scratch`] at the plan's width (nothing when it is empty) and calls [`Backend::trsm_run`].
 	fn trsm_run_alloc(
 		&self,
 		plan: &Self::TrsmPlan,
@@ -496,7 +530,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		rhs: MatMut<'_, T, usize, usize>,
 		par: Par<'_>,
 	) {
-		let req = self.trsm_scratch(plan);
+		let req = self
+			.trsm_scratch(plan)
+			.caller_backed(self.trsm_estimate(plan).width);
 		let mut empty = [];
 		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
 		let stack = match &mut buf {
@@ -522,8 +558,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		par: ParShape,
 	) -> Self::PotrfLeafPlan;
 
-	/// The scratch [`Backend::potrf_leaf_run`] needs for `plan`.
-	fn potrf_leaf_scratch(&self, plan: &Self::PotrfLeafPlan) -> StackReq;
+	/// The scratch [`Backend::potrf_leaf_run`] needs for `plan`, in three classes ([`ScratchReq`]).
+	fn potrf_leaf_scratch(&self, plan: &Self::PotrfLeafPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
 	fn potrf_leaf_estimate(&self, plan: &Self::PotrfLeafPlan) -> Estimate;
@@ -537,7 +573,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	/// # Panics
 	///
 	/// When `a` is not of `plan`'s call (its order and its strides), or `par` is not of its
-	/// parallelism; when `stack` cannot hold [`Backend::potrf_leaf_scratch`] of `plan`. Each
+	/// parallelism; when `stack` cannot hold the caller-backed
+	/// [`Backend::potrf_leaf_scratch`] of `plan` at its width. Each
 	/// before `a` is written.
 	fn potrf_leaf_run(
 		&self,
@@ -550,7 +587,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 
 	/// [`Backend::potrf_leaf_run`] with working memory the backend finds itself, as
 	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
-	/// [`Backend::potrf_leaf_scratch`] (nothing when it is empty) and calls
+	/// the caller-backed [`Backend::potrf_leaf_scratch`] at the plan's width (nothing when it is empty) and calls
 	/// [`Backend::potrf_leaf_run`].
 	fn potrf_leaf_run_alloc(
 		&self,
@@ -559,7 +596,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		regularization: Regularization<T::Real>,
 		par: Par<'_>,
 	) -> Result<LeafInfo, NonPositivePivot> {
-		let req = self.potrf_leaf_scratch(plan);
+		let req = self
+			.potrf_leaf_scratch(plan)
+			.caller_backed(self.potrf_leaf_estimate(plan).width);
 		let mut empty = [];
 		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
 		let stack = match &mut buf {
@@ -588,7 +627,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 
 	/// The scratch [`Backend::swap_rows_run`] needs for `plan`: empty for the backends of this
 	/// repository.
-	fn swap_rows_scratch(&self, plan: &Self::SwapRowsPlan) -> StackReq;
+	fn swap_rows_scratch(&self, plan: &Self::SwapRowsPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
 	fn swap_rows_estimate(&self, plan: &Self::SwapRowsPlan) -> Estimate;
@@ -603,8 +642,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	///
 	/// When `mat` is not of `plan`'s call (its shape and its strides), `trans` is not of its
 	/// length or holds an offset `trans[j]` with `j + trans[j]` past the last row, or `par` is
-	/// not of its parallelism; when `stack` cannot hold [`Backend::swap_rows_scratch`] of
-	/// `plan`. Each before `mat` is written.
+	/// not of its parallelism; when `stack` cannot hold the caller-backed
+	/// [`Backend::swap_rows_scratch`] of `plan` at its width. Each before `mat` is written.
 	fn swap_rows_run(
 		&self,
 		plan: &Self::SwapRowsPlan,
@@ -616,7 +655,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 
 	/// [`Backend::swap_rows_run`] with working memory the backend finds itself, as
 	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
-	/// [`Backend::swap_rows_scratch`] (nothing when it is empty) and calls
+	/// the caller-backed [`Backend::swap_rows_scratch`] at the plan's width (nothing when it is empty) and calls
 	/// [`Backend::swap_rows_run`].
 	fn swap_rows_run_alloc(
 		&self,
@@ -625,7 +664,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		trans: &[usize],
 		par: Par<'_>,
 	) {
-		let req = self.swap_rows_scratch(plan);
+		let req = self
+			.swap_rows_scratch(plan)
+			.caller_backed(self.swap_rows_estimate(plan).width);
 		let mut empty = [];
 		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
 		let stack = match &mut buf {
@@ -648,8 +689,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	fn lu_leaf_plan(&self, call: LuLeafCall, par: ParShape)
 	-> Self::LuLeafPlan;
 
-	/// The scratch [`Backend::lu_leaf_run`] needs for `plan`.
-	fn lu_leaf_scratch(&self, plan: &Self::LuLeafPlan) -> StackReq;
+	/// The scratch [`Backend::lu_leaf_run`] needs for `plan`, in three classes ([`ScratchReq`]).
+	fn lu_leaf_scratch(&self, plan: &Self::LuLeafPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
 	fn lu_leaf_estimate(&self, plan: &Self::LuLeafPlan) -> Estimate;
@@ -665,7 +706,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	///
 	/// When `a` is not of `plan`'s call (its shape and its strides), `start..end` is not its
 	/// panel, `trans` does not hold `end - start` offsets, or `par` is not of its parallelism;
-	/// when `stack` cannot hold [`Backend::lu_leaf_scratch`] of `plan`. Each before `a` is
+	/// when `stack` cannot hold the caller-backed
+	/// [`Backend::lu_leaf_scratch`] of `plan` at its width. Each before `a` is
 	/// written.
 	#[allow(clippy::too_many_arguments)]
 	fn lu_leaf_run(
@@ -681,7 +723,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 
 	/// [`Backend::lu_leaf_run`] with working memory the backend finds itself, as
 	/// [`Backend::gemm_run_alloc`] is to [`Backend::gemm_run`]. The default allocates
-	/// [`Backend::lu_leaf_scratch`] (nothing when it is empty) and calls
+	/// the caller-backed [`Backend::lu_leaf_scratch`] at the plan's width (nothing when it is empty) and calls
 	/// [`Backend::lu_leaf_run`].
 	fn lu_leaf_run_alloc(
 		&self,
@@ -692,7 +734,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		trans: &mut [usize],
 		par: Par<'_>,
 	) -> usize {
-		let req = self.lu_leaf_scratch(plan);
+		let req = self
+			.lu_leaf_scratch(plan)
+			.caller_backed(self.lu_leaf_estimate(plan).width);
 		let mut empty = [];
 		let mut buf = (req.size_bytes() != 0).then(|| MemBuffer::new(req));
 		let stack = match &mut buf {

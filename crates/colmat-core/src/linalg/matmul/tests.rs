@@ -68,8 +68,9 @@ fn the_default_entries_run_on_the_native_backend() {
 		);
 		assert_eq!(got, want);
 
-		let mut buf =
-			MemBuffer::new(matmul_scratch::<c64>(m, n, k, ParShape::Seq));
+		let mut buf = MemBuffer::new(
+			matmul_scratch::<c64>(m, n, k, ParShape::Seq).caller_backed(1),
+		);
 		let mut got = Mat::<c64>::zeros(m, n);
 		matmul_with_scratch(
 			&mut got,

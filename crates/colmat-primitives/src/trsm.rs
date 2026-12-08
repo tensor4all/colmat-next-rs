@@ -63,11 +63,10 @@ use crate::backend::{Backend, Estimate, TrsmCall};
 use crate::mat::{AsMatMut, AsMatRef, MatMut, MatRef};
 use crate::matmul::{matmul_scratch, matmul_with_scratch};
 use crate::{Accum, Conj, Par, ParShape, Shape};
+use colmat_base::workspace::{ScratchReq, carve, region_bytes, take_region};
 use colmat_base::{unzip, zip};
 use colmat_traits::math_utils::{ComplexFieldExt, RealFieldExt, one, zero};
 use colmat_traits::{ComplexField, Conjugate, Precision};
-#[cfg(feature = "threadteam")]
-use core::mem::MaybeUninit;
 use dyn_stack::{MemStack, StackReq};
 use reborrow::*;
 
@@ -377,7 +376,7 @@ pub fn check_call<T>(
 /// A full table is not an error: the query is then recomputed.
 struct Memo {
 	keys: [(usize, usize, usize, isize, isize); 48],
-	vals: [StackReq; 48],
+	vals: [ScratchReq; 48],
 	len: usize,
 }
 
@@ -385,7 +384,7 @@ impl Memo {
 	fn new() -> Self {
 		Self {
 			keys: [(0, 0, 0, 0, 0); 48],
-			vals: [StackReq::EMPTY; 48],
+			vals: [ScratchReq::EMPTY; 48],
 			len: 0,
 		}
 	}
@@ -407,11 +406,13 @@ struct Sizer<'a, B> {
 	stage: bool,
 }
 
-/// The scratch of [`run_solve`] under `plan`, on `backend`.
+/// The scratch of [`run_solve`] under `plan`, on `backend`, in three classes: every staging
+/// buffer and the parts of the parts that run side by side as `shared`, the products' own
+/// classes as they are (#79). The run takes it at the plan's width.
 pub fn solve_scratch<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &SolvePlan,
-) -> StackReq {
+) -> ScratchReq {
 	let TrsmCall {
 		n,
 		k,
@@ -434,7 +435,31 @@ pub fn solve_scratch<T: ComplexField, B: Backend<T>>(
 	)
 }
 
-/// The scratch of one solve of the recursion: what [`node`] takes.
+/// The participants a solve of order `n` with `k` right-hand sides uses on `par`: the widest
+/// width at which its work pays for one section, 1 on one thread. Every part of the recursion
+/// uses at most that many: a part has less work, so it pays at no wider width, and the flat
+/// split runs on exactly that width. A part of the recursion takes its scratch at this width.
+fn node_width<T: ComplexField>(par: ParShape, n: usize, k: usize) -> usize {
+	widest::<T>(par, n, k, usize::MAX)
+}
+
+/// The bytes of the caller-backed scratch of one solve of the recursion on `par`: its
+/// [`node_scratch`] at its [`node_width`].
+#[allow(clippy::too_many_arguments)]
+fn node_bytes<T: ComplexField, B: Backend<T>>(
+	sizer: &Sizer<'_, B>,
+	n: usize,
+	k: usize,
+	par: ParShape,
+	rs: isize,
+	cs: isize,
+	memo: &mut Memo,
+) -> usize {
+	node_scratch::<T, B>(sizer, n, k, par, rs, cs, memo)
+		.caller_backed_bytes(node_width::<T>(par, n, k))
+}
+
+/// The scratch of one solve of the recursion: what [`node`] takes, at [`node_width`].
 #[allow(clippy::too_many_arguments)]
 fn node_scratch<T: ComplexField, B: Backend<T>>(
 	sizer: &Sizer<'_, B>,
@@ -444,9 +469,9 @@ fn node_scratch<T: ComplexField, B: Backend<T>>(
 	rs: isize,
 	cs: isize,
 	memo: &mut Memo,
-) -> StackReq {
+) -> ScratchReq {
 	if n == 0 || k == 0 {
-		return StackReq::EMPTY;
+		return ScratchReq::EMPTY;
 	}
 	let key = (n, k, shape_key(par), rs, cs);
 	if let Some(i) = memo.keys[..memo.len].iter().position(|&x| x == key) {
@@ -469,14 +494,13 @@ fn node_scratch_imp<T: ComplexField, B: Backend<T>>(
 	rs: isize,
 	cs: isize,
 	memo: &mut Memo,
-) -> StackReq {
+) -> ScratchReq {
 	if k > CHUNK && n <= SMALL {
 		#[cfg(feature = "threadteam")]
 		if let Some((jobs, width)) = flat_split::<T>(par, n, k) {
-			let part = part_scratch::<T, B>(
+			return flat_scratch::<T, B>(
 				sizer, n, k, jobs, width, par, rs, cs, memo,
 			);
-			return StackReq::new::<u8>(part.saturating_mul(jobs));
 		}
 		let par = if join_pays::<T>(par, n, k) {
 			par
@@ -490,25 +514,20 @@ fn node_scratch_imp<T: ComplexField, B: Backend<T>>(
 				node_scratch::<T, B>(sizer, n, b, ParShape::Seq, rs, cs, memo);
 			return ra.or(rb);
 		}
+		// the two halves side by side: the first's whole region in front (`shared` of the
+		// join), then the second's classes
 		let (pa, pb) = halves(par);
-		let ra = node_scratch::<T, B>(sizer, n, a, pa, rs, cs, memo);
+		let ra = node_bytes::<T, B>(sizer, n, a, pa, rs, cs, memo);
 		let rb = node_scratch::<T, B>(sizer, n, b, pb, rs, cs, memo);
-		return StackReq::new::<u8>(ra.unaligned_bytes_required()).and(rb);
+		return ScratchReq::shared(StackReq::new::<u8>(ra)).and(rb);
 	}
 	if staged::<T>(sizer.stage, n, k, rs, cs) {
 		let ld = stage::staged_stride::<T>(n);
-		return StackReq::new::<T>(ld * k).and(node_scratch::<T, B>(
-			sizer,
-			n,
-			k,
-			par,
-			1,
-			ld as isize,
-			memo,
-		));
+		return ScratchReq::shared(StackReq::new::<T>(ld * k))
+			.and(node_scratch::<T, B>(sizer, n, k, par, 1, ld as isize, memo));
 	}
 	if n <= BASE {
-		return StackReq::EMPTY;
+		return ScratchReq::EMPTY;
 	}
 	let bs = block_size(n);
 	let top = node_scratch::<T, B>(sizer, bs, k, par, rs, cs, memo);
@@ -517,18 +536,57 @@ fn node_scratch_imp<T: ComplexField, B: Backend<T>>(
 	top.or(product).or(bot)
 }
 
-/// The bytes of one part of the flat split: enough for a chunk of either size the split makes
-/// (`k / jobs`, rounded up or down), on either width of the parts `for_each_with_par` cuts the
-/// region of `width` into, aligned by the part itself.
-///
-/// `for_each_with_par` runs the chunks on `min(jobs, width)` parts of the region, forked evenly
-/// (`team::for_each_child`; threadteam's `Plan::Even`), so each part is `width / parts` members
-/// wide, or one more. Sizing a part for every width up to `width` instead multiplied, at every
-/// level of a nested split, the product scratch of a backend that asks a fixed amount per tile:
-/// tens of gigabytes for `64 x 2000` on a team of 8 on x86-64 (#72).
+/// The shapes a part of `w` participants of `par`'s team may run a chunk at: the sub-team's
+/// (`for_each_with_par` hands a part of one participant a team of one), and `Seq` for a part of
+/// one, which a solve sizes alike.
+#[cfg(feature = "threadteam")]
+fn part_shapes(par: ParShape, w: usize) -> [ParShape; 2] {
+	let ParShape::Team(_, costs) = par else {
+		unreachable!("a flat split runs on a team")
+	};
+	let team =
+		ParShape::Team(core::num::NonZeroUsize::new(w.max(1)).unwrap(), costs);
+	[team, if w < 2 { ParShape::Seq } else { team }]
+}
+
+/// The bytes of one part of the flat split on `w` participants: the caller-backed scratch of a
+/// chunk of either size the split makes (`k / jobs`, rounded up or down) at that width. A part
+/// solves its chunks one after the other in its region.
 #[cfg(feature = "threadteam")]
 #[allow(clippy::too_many_arguments)]
-fn part_scratch<T: ComplexField, B: Backend<T>>(
+fn part_bytes<T: ComplexField, B: Backend<T>>(
+	sizer: &Sizer<'_, B>,
+	n: usize,
+	k: usize,
+	jobs: usize,
+	w: usize,
+	par: ParShape,
+	rs: isize,
+	cs: isize,
+	memo: &mut Memo,
+) -> usize {
+	let mut bytes = 0usize;
+	for shape in part_shapes(par, w) {
+		for chunk in [k / jobs, k.div_ceil(jobs)] {
+			bytes = bytes
+				.max(node_bytes::<T, B>(sizer, n, chunk, shape, rs, cs, memo));
+		}
+	}
+	bytes
+}
+
+/// The scratch of the flat split: `for_each_with_par` runs the chunks on `parts = min(jobs,
+/// width)` parts of the region, forked evenly (`team::for_each_child`; threadteam's
+/// `Plan::Even`), so each part is `width / parts` members wide, or one more. Each part solves
+/// its chunks in a region of its own: as the children agreed on #79, `parts` times a chunk's
+/// `shared` and the largest `per_member`, on `width` participants.
+///
+/// Sizing a part for every width up to `width` instead multiplied, at every level of a nested
+/// split, the product scratch of a backend that asks a fixed amount per tile: tens of
+/// gigabytes for `64 x 2000` on a team of 8 on x86-64 (#72).
+#[cfg(feature = "threadteam")]
+#[allow(clippy::too_many_arguments)]
+fn flat_scratch<T: ComplexField, B: Backend<T>>(
 	sizer: &Sizer<'_, B>,
 	n: usize,
 	k: usize,
@@ -538,29 +596,29 @@ fn part_scratch<T: ComplexField, B: Backend<T>>(
 	rs: isize,
 	cs: isize,
 	memo: &mut Memo,
-) -> usize {
-	let ParShape::Team(_, costs) = par else {
-		unreachable!("a flat split runs on a team")
-	};
-	let sizes = [k / jobs, k.div_ceil(jobs)];
+) -> ScratchReq {
 	let parts = jobs.min(width);
-	let widths = [width / parts, width.div_ceil(parts)];
-	let mut bytes = 0usize;
-	for chunk in sizes {
-		bytes = bytes.max(
-			node_scratch::<T, B>(sizer, n, chunk, ParShape::Seq, rs, cs, memo)
-				.unaligned_bytes_required(),
-		);
-		for w in widths {
-			let shape =
-				ParShape::Team(core::num::NonZeroUsize::new(w).unwrap(), costs);
-			bytes = bytes.max(
-				node_scratch::<T, B>(sizer, n, chunk, shape, rs, cs, memo)
-					.unaligned_bytes_required(),
-			);
+	let (mut shared, mut domain) = (0usize, 0usize);
+	let mut member = ScratchReq::EMPTY;
+	for w in [width / parts, width.div_ceil(parts)] {
+		for shape in part_shapes(par, w) {
+			for chunk in [k / jobs, k.div_ceil(jobs)] {
+				let child =
+					node_scratch::<T, B>(sizer, n, chunk, shape, rs, cs, memo);
+				shared = shared.max(region_bytes(child.shared));
+				domain = domain.max(region_bytes(child.per_domain));
+				member = member.or(ScratchReq::per_member(child.per_member));
+			}
 		}
 	}
-	bytes
+	let times = |bytes: usize| {
+		if bytes == 0 {
+			StackReq::EMPTY
+		} else {
+			StackReq::new::<u8>(bytes.saturating_mul(parts))
+		}
+	};
+	ScratchReq::new(times(shared), times(domain), member.per_member)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -576,11 +634,13 @@ struct Solve<'a, B> {
 
 /// The solve as `plan` says, without its checks, on `backend`'s matrix product: `rhs ←
 /// op(tri)⁻¹·rhs` with `tri` lower triangular (unit when the call says so), every product and
-/// staging buffer taking its memory from `stack`, which holds [`solve_scratch`].
+/// staging buffer taking its memory from `stack`, which holds [`solve_scratch`] caller-backed
+/// at the plan's width ([`SolvePlan::estimate`]). The solve runs on at most that many of the
+/// participants of `par`.
 ///
 /// # Panics
 ///
-/// When `stack` cannot hold [`solve_scratch`], before `rhs` is written.
+/// When `stack` cannot hold that, before `rhs` is written.
 pub fn run_solve<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &SolvePlan,
@@ -592,7 +652,10 @@ pub fn run_solve<T: ComplexField, B: Backend<T>>(
 ) {
 	// before anything is written: a product of the recursion would find a short stack only
 	// after the blocks before it were solved
-	equator::assert!(stack.can_hold(solve_scratch(backend, plan)));
+	let req = solve_scratch(backend, plan);
+	equator::assert!(stack.can_hold(req.caller_backed(plan.width)));
+	let (region, _) = take_region(stack, req.caller_backed_bytes(plan.width));
+	let stack = MemStack::new(region);
 	let solve = Solve {
 		backend,
 		unit: plan.call.unit,
@@ -627,36 +690,60 @@ fn node<T: ComplexField, B: Backend<T>>(
 				backend: solve.backend,
 				stage: solve.stage,
 			};
-			let part = part_scratch::<T, B>(
-				&sizer,
-				n,
-				k,
-				jobs,
-				width,
-				par.shape(),
-				rs,
-				cs,
-				&mut Memo::new(),
+			// one region per part, each sized for the width of its part; the chunks a part
+			// solves one after the other reuse it
+			let shape = par.shape();
+			let (lo, hi) = {
+				let parts = jobs.min(width);
+				(width / parts, width.div_ceil(parts))
+			};
+			let mut memo = Memo::new();
+			let (b_lo, b_hi) = (
+				part_bytes::<T, B>(
+					&sizer, n, k, jobs, lo, shape, rs, cs, &mut memo,
+				),
+				part_bytes::<T, B>(
+					&sizer, n, k, jobs, hi, shape, rs, cs, &mut memo,
+				),
 			);
-			let (mem, _) =
-				stack.make_aligned_uninit::<u8>(part.saturating_mul(jobs), 1);
+			let bytes_of = |w: usize| {
+				if w == lo {
+					b_lo
+				} else if w == hi {
+					b_hi
+				} else {
+					part_bytes::<T, B>(
+						&sizer,
+						n,
+						k,
+						jobs,
+						w,
+						shape,
+						rs,
+						cs,
+						&mut Memo::new(),
+					)
+				}
+			};
+			let total = colmat_base::utils::thread::for_each_scratch_bytes::<
+				Chunks<'_, T>,
+			>(width, jobs, jobs, bytes_of);
+			let (mem, _) = take_region(stack, total);
 			let chunks = Chunks {
 				rhs,
-				mem,
-				part,
 				first: 0,
 				len: jobs,
 				k,
 				jobs,
 			};
 			colmat_base::utils::thread::with_width(par, width, |par| {
-				colmat_base::utils::thread::for_each_with_par(
+				colmat_base::utils::thread::for_each_with_scratch(
 					par,
 					jobs,
 					chunks,
-					|(chunk, mem), par| {
-						node(solve, tri, chunk, par, MemStack::new(mem))
-					},
+					mem,
+					bytes_of,
+					|chunk, par, stack| node(solve, tri, chunk, par, stack),
 				)
 			});
 			return;
@@ -680,17 +767,9 @@ fn node<T: ComplexField, B: Backend<T>>(
 			backend: solve.backend,
 			stage: solve.stage,
 		};
-		let bytes = node_scratch::<T, B>(
-			&sizer,
-			n,
-			k / 2,
-			pa,
-			rs,
-			cs,
-			&mut Memo::new(),
-		)
-		.unaligned_bytes_required();
-		let (front, rest) = stack.make_aligned_uninit::<u8>(bytes, 1);
+		let bytes =
+			node_bytes::<T, B>(&sizer, n, k / 2, pa, rs, cs, &mut Memo::new());
+		let (front, rest) = take_region(stack, bytes);
 		colmat_base::utils::thread::join_raw(
 			move |par| node(solve, tri, left, par, MemStack::new(front)),
 			move |par| node(solve, tri, right, par, rest),
@@ -700,7 +779,9 @@ fn node<T: ComplexField, B: Backend<T>>(
 	}
 	if staged::<T>(solve.stage, n, k, rs, cs) {
 		let ld = stage::staged_stride::<T>(n);
-		let (mut buf, stack) = stack.make_with::<T>(ld * k, |_| zero());
+		let (front, stack) =
+			carve(stack, region_bytes(StackReq::new::<T>(ld * k)));
+		let (mut buf, _) = front.make_with::<T>(ld * k, |_| zero());
 		let mut copy =
 			MatMut::from_column_major_slice_with_stride_mut(&mut buf, n, k, ld);
 		copy.copy_from(rhs.rb());
@@ -736,13 +817,11 @@ fn node<T: ComplexField, B: Backend<T>>(
 	node(solve, tri_br, bot, par, stack);
 }
 
-/// The column chunks of the flat split, each with its part of the stack: chunk `i` of `jobs`
+/// The column chunks of the flat split: chunk `i` of `jobs`
 /// starts at column `i·(k / jobs) + min(i, k % jobs)`, as faer's `par_col_partition_mut` cuts.
 #[cfg(feature = "threadteam")]
 struct Chunks<'a, T> {
 	rhs: MatMut<'a, T, usize, usize>,
-	mem: &'a mut [MaybeUninit<u8>],
-	part: usize,
 	/// The index of the first chunk among all `jobs`.
 	first: usize,
 	/// The chunks held.
@@ -762,7 +841,7 @@ impl<T> Chunks<'_, T> {
 #[cfg(feature = "threadteam")]
 impl<'a, T: Send> colmat_base::utils::thread::Producer for Chunks<'a, T> {
 	type IntoIter = ChunkIter<'a, T>;
-	type Item = (MatMut<'a, T, usize, usize>, &'a mut [MaybeUninit<u8>]);
+	type Item = MatMut<'a, T, usize, usize>;
 
 	#[inline]
 	fn len(&self) -> usize {
@@ -775,20 +854,15 @@ impl<'a, T: Send> colmat_base::utils::thread::Producer for Chunks<'a, T> {
 		let cols = self.start(self.first + index) - self.start(self.first);
 		let Self {
 			rhs,
-			mem,
-			part,
 			first,
 			len,
 			k,
 			jobs,
 		} = self;
 		let (l, r) = rhs.split_at_col_mut(cols);
-		let (ml, mr) = mem.split_at_mut(index * part);
 		(
 			Self {
 				rhs: l,
-				mem: ml,
-				part,
 				first,
 				len: index,
 				k,
@@ -796,8 +870,6 @@ impl<'a, T: Send> colmat_base::utils::thread::Producer for Chunks<'a, T> {
 			},
 			Self {
 				rhs: r,
-				mem: mr,
-				part,
 				first: first + index,
 				len: len - index,
 				k,
@@ -817,7 +889,7 @@ struct ChunkIter<'a, T>(Option<Chunks<'a, T>>);
 
 #[cfg(feature = "threadteam")]
 impl<'a, T: Send> Iterator for ChunkIter<'a, T> {
-	type Item = (MatMut<'a, T, usize, usize>, &'a mut [MaybeUninit<u8>]);
+	type Item = MatMut<'a, T, usize, usize>;
 
 	fn next(&mut self) -> Option<Self::Item> {
 		use colmat_base::utils::thread::Producer;
@@ -827,7 +899,7 @@ impl<'a, T: Send> Iterator for ChunkIter<'a, T> {
 		}
 		let (one, rest) = chunks.split_at(1);
 		self.0 = Some(rest);
-		Some((one.rhs, one.mem))
+		Some(one.rhs)
 	}
 }
 
@@ -1055,20 +1127,53 @@ fn lower_call(
 
 /// The scratch [`trsm_with_scratch`] needs on `backend` for a solve with `triangular` of order
 /// `n` against `k` right-hand sides of strides `(rhs_row_stride, rhs_col_stride)` on `par`: the
-/// backend's for its plan, and nothing for an empty right-hand side.
+/// backend's for its plan, in three classes ([`ScratchReq`], #79), and nothing for an empty
+/// right-hand side. The stack of [`trsm_with_scratch`] holds it caller-backed on the degree of
+/// `par` ([`ScratchReq::caller_backed`]).
 pub fn trsm_scratch<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	triangular: Triangular,
+	n: usize,
+	k: usize,
+	strides: (isize, isize),
+	par: ParShape,
+) -> ScratchReq {
+	trsm_needs(backend, triangular, n, k, strides, par).0
+}
+
+/// [`trsm_scratch`], and the width the call takes it at: its plan's.
+fn trsm_needs<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	triangular: Triangular,
 	n: usize,
 	k: usize,
 	(rhs_row_stride, rhs_col_stride): (isize, isize),
 	par: ParShape,
-) -> StackReq {
+) -> (ScratchReq, usize) {
 	if n == 0 || k == 0 {
-		return StackReq::EMPTY;
+		return (ScratchReq::EMPTY, 1);
 	}
 	let call = lower_call(triangular, n, k, rhs_row_stride, rhs_col_stride);
-	backend.trsm_scratch(&backend.trsm_plan(call, par))
+	let plan = backend.trsm_plan(call, par);
+	(
+		backend.trsm_scratch(&plan),
+		backend.trsm_estimate(&plan).width,
+	)
+}
+
+/// Whether `stack` holds the scratch of a solve: its [`trsm_scratch`] caller-backed at the
+/// width of its plan. What a driver that solves on its own stack checks before it writes.
+pub fn trsm_fits<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	triangular: Triangular,
+	n: usize,
+	k: usize,
+	strides: (isize, isize),
+	par: ParShape,
+	stack: &MemStack,
+) -> bool {
+	let (req, width) = trsm_needs(backend, triangular, n, k, strides, par);
+	stack.can_hold(req.caller_backed(width))
 }
 
 /// `rhs ← op(tri)⁻¹·rhs`, with `tri` the `triangular` part of a square matrix and `op` the
@@ -1076,7 +1181,9 @@ pub fn trsm_scratch<T: ComplexField, B: Backend<T>>(
 /// of `tri` outside the triangle are not read, nor is its diagonal for a unit `triangular`.
 ///
 /// `stack` must hold [`trsm_scratch(backend, triangular, n, k, (rhs.row_stride(),
-/// rhs.col_stride()), par.shape())`](trsm_scratch). The call allocates nothing else if the
+/// rhs.col_stride()), par.shape())`](trsm_scratch) on the caller-backed route at the degree of
+/// `par` ([`.caller_backed(par.degree())`](ScratchReq::caller_backed)); the call takes it at the
+/// width of the backend's plan, which is at most that. The call allocates nothing else if the
 /// backend keeps its contract. The same call at the same width gives the same bits.
 ///
 /// # Panics
@@ -1098,15 +1205,15 @@ pub fn trsm_with_scratch<T: ComplexField, B: Backend<T>, N: Shape, K: Shape>(
 	let rhs = rhs.as_mat_mut();
 	precondition(tri.nrows(), tri.ncols(), rhs.nrows(), rhs.ncols());
 	let rhs = rhs.as_dyn_mut().as_dyn_stride_mut();
-	let req = trsm_scratch(
+	equator::assert!(trsm_fits(
 		backend,
 		triangular,
 		rhs.nrows(),
 		rhs.ncols(),
 		(rhs.row_stride(), rhs.col_stride()),
 		par.shape(),
-	);
-	equator::assert!(stack.can_hold(req));
+		stack,
+	));
 	trsm_imp(
 		backend,
 		tri.as_dyn().as_dyn_stride(),

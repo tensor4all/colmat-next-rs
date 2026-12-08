@@ -287,6 +287,81 @@ pub fn for_each_with_par<P: Producer>(
 	}
 }
 
+/// [`for_each_with_par`] whose closure also receives a part of `scratch` of its own: the block
+/// of items one participant walks gets `part_bytes(width)` bytes, `width` being the
+/// participants of its part of the team, and hands them to each of its items in turn. On one
+/// thread the caller walks every item with the first `part_bytes(1)` bytes.
+///
+/// This is how a run on the caller-backed route (#79, spec §6.3) gives each participant its own
+/// `per_member` slot, and each concurrent child its own region: the parts never overlap, and
+/// they add up to at most [`for_each_scratch_bytes`] of the same arguments.
+///
+/// # Panics
+///
+/// When `scratch` is shorter than [`for_each_scratch_bytes`], before any item runs.
+#[track_caller]
+pub fn for_each_with_scratch<P: Producer>(
+	par: Par,
+	n_jobs: usize,
+	producer: P,
+	scratch: &mut [core::mem::MaybeUninit<u8>],
+	part_bytes: impl Sync + Fn(usize) -> usize,
+	f: impl Sync + Fn(P::Item, Par, &mut dyn_stack::MemStack),
+) {
+	match par {
+		Par::Seq => {
+			if producer.len() == 0 {
+				return;
+			}
+			let bytes = part_bytes(1);
+			equator::assert!(bytes <= scratch.len());
+			let part = &mut scratch[..bytes];
+			for item in producer.into_items() {
+				f(item, Par::Seq, dyn_stack::MemStack::new(part))
+			}
+		},
+		#[cfg(feature = "threadteam")]
+		Par::Team(team) => super::team::for_each_child_with_scratch(
+			team,
+			n_jobs,
+			producer,
+			scratch,
+			part_bytes,
+			|item, child, stack| f(item, Par::Team(child), stack),
+		),
+		#[cfg(not(feature = "threadteam"))]
+		Par::__Lifetime(x, _) => {
+			let _ = (n_jobs, producer, scratch, part_bytes, f);
+			match x {}
+		},
+	}
+}
+
+/// The bytes the parts of [`for_each_with_scratch`] add up to, for `len` items of a producer of
+/// type `P` over `n_jobs` jobs on a `Par` of `degree` participants (`part_bytes(1)` on one).
+pub fn for_each_scratch_bytes<P: Producer>(
+	degree: usize,
+	n_jobs: usize,
+	len: usize,
+	part_bytes: impl Fn(usize) -> usize,
+) -> usize {
+	if len == 0 {
+		return 0;
+	}
+	if degree < 2 {
+		return part_bytes(1);
+	}
+	#[cfg(feature = "threadteam")]
+	{
+		super::team::dealt_bytes::<P>(degree, n_jobs, len, part_bytes)
+	}
+	#[cfg(not(feature = "threadteam"))]
+	{
+		let _ = n_jobs;
+		part_bytes(1)
+	}
+}
+
 /// runs the two operations concurrently on a split of `par` in which the first receives
 /// `size_a` threads (clamped so that both get at least one) and the second the rest
 pub fn join_sized(
