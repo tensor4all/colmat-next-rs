@@ -170,6 +170,10 @@ All notable changes are recorded here. The format follows
   - **The classes of the existing buffers.**
     - The leaves' buffers are `per_member`: the POTRF leaf's roots and staging buffer, and
       the LU leaf's staging buffer.
+    - The POTRF leaf's staging buffer is taken uninitialised (item 6, option (a) on #79). The
+      copy writes the lower triangle. The kernel reads the strictly upper part of each
+      batch's diagonal block, and only that part is set to zero, before the kernel runs; the
+      whole buffer was zero-filled before.
     - The packed product's packing memory is `per_member`, sized for the largest tile.
     - The matrix-vector partial sums are `shared`.
     - The TRSM staging buffer is `shared`.

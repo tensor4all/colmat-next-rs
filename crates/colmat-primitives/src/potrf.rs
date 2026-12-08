@@ -52,7 +52,9 @@
 //!   factor, is computed as colmat-rs computes it.
 //! - **The staging buffer** comes from the plan's scratch, not from a per-thread buffer
 //!   (`kernel-selection.md` §11.10), so a nested call stages too; colmat-rs fell back to the
-//!   scalar kernel when its buffer was taken.
+//!   scalar kernel when its buffer was taken. It is taken uninitialised: the copy writes the
+//!   lower triangle, and only the strictly upper part of each batch's diagonal block, which the
+//!   kernel reads, is set to zero (#79, item 6).
 //! - **The pivots' square roots** (colmat-rs's `D`) are kept in the plan's scratch, not in a
 //!   temporary of the caller.
 
@@ -260,22 +262,36 @@ pub fn run_leaf<T: ComplexField>(
 	let (mut roots, stack) = stack.make_with::<T::Real>(n, |_| zero());
 	let mut a = a;
 	let result = if let Some(a) = a.rb_mut().try_as_col_major_mut() {
-		simd_leaf(a, &mut roots, &reg)
+		simd_leaf(a, &mut roots, &reg, false)
 	} else if plan.stage {
 		let ld = staged_stride::<T>(n);
-		let (mut buf, _) = stack.make_with::<T>(ld * n, |_| zero());
-		let mut s =
-			MatMut::from_column_major_slice_with_stride_mut(&mut buf, n, n, ld);
+		// taken uninitialised (#79, item 6): the copy below writes the lower triangle, and the
+		// kernel fills the strictly upper part of each batch's diagonal block before it reads it
+		// (`fill_upper`). No other entry is read, and no reference to one is formed.
+		let (buf, _) = stack.make_uninit::<T>(ld * n);
+		// SAFETY: `buf` holds `ld * n` elements, with `ld >= n`, so the `n x n` view of column
+		// stride `ld` lies inside it; it is exclusively borrowed for the view's life; an element
+		// is written before it is read (see above), as the view allows.
+		let mut s = unsafe {
+			MatMut::from_raw_parts_mut(
+				buf.as_mut_ptr() as *mut T,
+				n,
+				n,
+				1,
+				ld as isize,
+			)
+		};
 		for j in 0..n {
 			for i in j..n {
-				s[(i, j)] = a[(i, j)].clone();
+				// SAFETY: `(i, j)` is inside the view, and no other borrow of it is live.
+				unsafe { s.ptr_inbounds_at_mut(i, j).write(a[(i, j)].clone()) };
 			}
 		}
 		let s_cm = s
 			.rb_mut()
 			.try_as_col_major_mut()
 			.expect("the staging buffer is column-major");
-		let r = simd_leaf(s_cm, &mut roots, &reg);
+		let r = simd_leaf(s_cm, &mut roots, &reg, true);
 		for j in 0..n {
 			for i in j..n {
 				a[(i, j)] = s[(i, j)].clone();
@@ -335,22 +351,33 @@ fn root<R: colmat_traits::RealField>(diag: R) -> Option<R> {
 // ---------------------------------------------------------------------------------------------
 // The SIMD kernel (colmat-rs `simd_cholesky_matrix` and `simd_cholesky_row_batch`)
 
+/// With `fill_upper`, the strictly upper part of each batch's diagonal block is set to zero
+/// before the batch runs: the kernel reads and writes those entries (rows `j..j_next` of the
+/// batch's columns), though they never reach the lower triangle. The staging buffer sets it, as
+/// it is taken uninitialised (#79, item 6).
 fn simd_leaf<T: ComplexField>(
 	a: MatMut<'_, T, usize, usize, ContiguousFwd, isize>,
 	roots: &mut [T::Real],
 	reg: &Reg<T::Real>,
+	fill_upper: bool,
 ) -> Result<usize, usize> {
 	struct Impl<'a, 'r, T: ComplexField> {
 		a: MatMut<'a, T, usize, usize, ContiguousFwd, isize>,
 		roots: &'r mut [T::Real],
 		reg: &'r Reg<T::Real>,
+		fill_upper: bool,
 	}
 	impl<T: ComplexField> WithSimd for Impl<'_, '_, T> {
 		type Output = Result<usize, usize>;
 
 		#[inline(always)]
 		fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
-			let Self { a, roots, reg } = self;
+			let Self {
+				a,
+				roots,
+				reg,
+				fill_upper,
+			} = self;
 			let n = a.ncols();
 			// rows in batches of four registers (colmat-rs `simd_cholesky_matrix`)
 			let batch = 4 * P::<T>::lanes::<S>();
@@ -359,6 +386,17 @@ fn simd_leaf<T: ComplexField>(
 			let mut j = 0;
 			while j < n {
 				let j_next = Ord::min(j + batch, n);
+				if fill_upper {
+					for c in j + 1..j_next {
+						for r in j..c {
+							// SAFETY: `r < c < n`, inside the view, and no other borrow of
+							// the element is live.
+							unsafe {
+								a.ptr_inbounds_at_mut(r, c).write(zero())
+							};
+						}
+					}
+				}
 				crate::with_dim!(HEAD, j_next);
 				let head = a.rb_mut().submatrix_mut(0, 0, HEAD, HEAD);
 				count += row_batch::<T, S>(
@@ -373,7 +411,12 @@ fn simd_leaf<T: ComplexField>(
 			Ok(count)
 		}
 	}
-	dispatch::<T, _>(Impl { a, roots, reg })
+	dispatch::<T, _>(Impl {
+		a,
+		roots,
+		reg,
+		fill_upper,
+	})
 }
 
 /// Rows `start..n` of every column of the `n x n` `a`: the columns before `start` are updated
