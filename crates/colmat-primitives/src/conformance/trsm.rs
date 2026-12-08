@@ -245,7 +245,13 @@ pub fn trsm_residual<T: Scalar>(
 ) -> (f64, f64) {
 	let mut acc = (0.0, 0.0);
 	let mut mag = 0.0;
-	for p in 0..n {
+	// Only the triangle's columns of row `i` can be nonzero; the others were skipped as zeros,
+	// so the sums, taken in the same order, keep their bits.
+	let terms = match triangular {
+		Triangular::Lower | Triangular::UnitLower => 0..(i + 1).min(n),
+		Triangular::Upper | Triangular::UnitUpper => i..n,
+	};
+	for p in terms {
 		let ap = op_entry(triangular, conj, &a, i, p);
 		if ap == (0.0, 0.0) {
 			continue;
@@ -347,14 +353,18 @@ fn check<T: Scalar, B: Backend<T>>(
 		core::any::type_name::<T>(),
 		reason.unwrap_or("the default")
 	);
+	let a_vals = a_vals.as_slice();
 	for j in 0..k {
+		// the solution's column, read from its buffer once rather than once per term
+		let x: Vec<T> = (0..n).map(|p| b.get(p, j)).collect();
+		let x = x.as_slice();
 		for i in 0..n {
 			let (res, bound) = trsm_residual(
 				triangular,
 				conj,
 				n,
 				|r, c| a_vals[r + n * c],
-				|p| b.get(p, j),
+				|p| x[p],
 				b_vals[i + n * j],
 				i,
 				c,

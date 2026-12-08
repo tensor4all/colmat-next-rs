@@ -133,6 +133,15 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `colmat-base`, `colmat-primitives` (#86, fixes 3–4): the conformance helpers do less work
+  per check, for Miri. `trsm_residual` sums only the terms of row `i` inside the triangle (the
+  others were zeros it skipped, so the sums keep their order and their bits), and the solve's
+  check reads each column of the solution from its buffer once, not once per term.
+  `Strided::assert_padding_untouched` walks the view's slots in increasing runs and checks the
+  gaps between them as slices, instead of marking every slot of the buffer in a mask; strides
+  whose lines interleave fall back to sorting the offsets. Its message is unchanged. A new test
+  writes each slot of the buffer in turn, on the 16 layouts and on padded, interleaved and
+  negative strides, and checks that the slots outside the view, and only those, are flagged.
 - `colmat-base` (#86, fixes 1–2): the bound checks of the per-element accessors (`at`/`at_mut`
   of matrices, columns and rows, `ptr_inbounds_at`, `MatRef::row`/`col`, `checked_idx`,
   `unchecked_idx` and their `_inc` forms, and the comparisons of `Idx`/`IdxInc` with `Dim`)
