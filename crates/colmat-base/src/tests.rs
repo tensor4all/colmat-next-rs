@@ -484,3 +484,257 @@ fn triangular_lower_copy_tiles_and_leaves_the_upper_triangle() {
 		}
 	}
 }
+
+/// The payload of the panic of `f`, which must panic with a `String`.
+fn panic_text(f: impl FnOnce()) -> String {
+	let payload =
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+	payload.downcast_ref::<String>().unwrap().clone()
+}
+
+/// `text` is equator's message for a check in `file`: the location line, then
+/// `body`.
+#[track_caller]
+fn assert_equator_message(text: &str, file: &str, body: &str) {
+	let (location, rest) = text.split_once('\n').unwrap();
+	assert!(location.starts_with("Assertion failed at "), "{text}");
+	assert!(location.contains(&format!("src/{file}:")), "{text}");
+	assert_eq!(rest, body);
+}
+
+/// The accessors whose checks go through `hot_assert!` (#86) panic with the
+/// message `equator::assert!` built before: the bodies below are the ones
+/// `main` at `0010403` printed, and the location is still the accessor's.
+#[test]
+fn hot_accessor_checks_keep_their_panic_message() {
+	let row3 =
+		"Assertion failed: row < self.nrows()\n- row = 3\n- self.nrows() = 3";
+	let col2 =
+		"Assertion failed: col < self.ncols()\n- col = 2\n- self.ncols() = 2";
+	let col3 =
+		"Assertion failed: col < self.ncols()\n- col = 3\n- self.ncols() = 3";
+	let mut a = Mat::<f64>::zeros(3, 2);
+	let mut c = Col::<f64>::zeros(3);
+	let mut r = Row::<f64>::zeros(3);
+
+	let t = panic_text(|| _ = a.as_ref().at(3, 0));
+	assert_equator_message(&t, "mat/matref.rs", row3);
+	let t = panic_text(|| _ = a.as_ref().at(0, 2));
+	assert_equator_message(&t, "mat/matref.rs", col2);
+	let t = panic_text(|| _ = a.as_ref().at(3, 2));
+	assert_equator_message(&t, "mat/matref.rs", &format!("{row3}\n{col2}"));
+	let t = panic_text(|| _ = a[(3, 0)]);
+	assert_equator_message(&t, "mat/matref.rs", row3);
+	let t = panic_text(|| _ = a.as_ref().col(2));
+	assert_equator_message(
+		&t,
+		"mat/matref.rs",
+		"Assertion failed: j < self.ncols()\n- j = 2\n- self.ncols() = 2",
+	);
+	let t = panic_text(|| _ = a.as_ref().row(3));
+	assert_equator_message(
+		&t,
+		"mat/matref.rs",
+		"Assertion failed: i < self.nrows()\n- i = 3\n- self.nrows() = 3",
+	);
+	let t = panic_text(|| _ = a.as_mut().at_mut(0, 2));
+	assert_equator_message(&t, "mat/matmut.rs", col2);
+	let t = panic_text(|| _ = c.as_ref().at(3));
+	assert_equator_message(&t, "col/colref.rs", row3);
+	let t = panic_text(|| _ = c.as_mut().at_mut(3));
+	assert_equator_message(&t, "col/colmut.rs", row3);
+	let t = panic_text(|| _ = r.as_ref().at(3));
+	assert_equator_message(&t, "row/rowref.rs", col3);
+	let t = panic_text(|| _ = r.as_mut().at_mut(3));
+	assert_equator_message(&t, "row/rowmut.rs", col3);
+	let idx3 = "Assertion failed: idx < self.unbound()\n- idx = 3\n- self.unbound() = 3";
+	let idx4 = "Assertion failed: idx <= self.unbound()\n- idx = 4\n- self.unbound() = 3";
+	let t = panic_text(|| _ = Shape::checked_idx(3usize, 3));
+	assert_equator_message(&t, "lib.rs", idx3);
+	let t = panic_text(|| _ = Shape::checked_idx_inc(3usize, 4));
+	assert_equator_message(&t, "lib.rs", idx4);
+
+	// The debug checks of the unchecked accessors, which panic before any
+	// pointer is formed.
+	if cfg!(debug_assertions) {
+		// SAFETY: none of these returns; each panics in its debug check.
+		unsafe {
+			let t = panic_text(|| _ = Shape::unchecked_idx(3usize, 3));
+			assert_equator_message(&t, "lib.rs", idx3);
+			let t = panic_text(|| _ = Shape::unchecked_idx_inc(3usize, 4));
+			assert_equator_message(&t, "lib.rs", idx4);
+			let t = panic_text(|| _ = a.as_ref().ptr_inbounds_at(3, 1));
+			assert_equator_message(&t, "mat/matref.rs", row3);
+			let t = panic_text(|| _ = r.as_ref().ptr_inbounds_at(3));
+			assert_equator_message(&t, "row/rowref.rs", col3);
+			let t = panic_text(|| _ = r.as_mut().ptr_inbounds_at_mut(3));
+			assert_equator_message(&t, "row/rowmut.rs", col3);
+		}
+	}
+}
+
+/// `hot_assert!` panics with `equator::assert!`'s message, apart from the
+/// location, for one condition and for `all(..)` with any of its conditions
+/// failing, and does not panic when the condition holds.
+#[test]
+fn hot_assert_builds_equators_message() {
+	let body = |t: String| t.split_once('\n').unwrap().1.to_owned();
+	for (i, j) in [(0usize, 0usize), (3, 0), (0, 2), (3, 2)] {
+		let (m, n) = (3usize, 2usize);
+		let pass = i < m && j < n;
+		let hot = std::panic::catch_unwind(|| hot_assert!(all(i < m, j < n,)));
+		assert_eq!(hot.is_ok(), pass);
+		let single = std::panic::catch_unwind(|| hot_assert!(i < m));
+		assert_eq!(single.is_ok(), i < m);
+		if !pass {
+			assert_eq!(
+				body(panic_text(|| hot_assert!(all(i < m, j < n,)))),
+				body(panic_text(|| ::equator::assert!(all(i < m, j < n,)))),
+			);
+		}
+		if i >= m {
+			assert_eq!(
+				body(panic_text(|| hot_assert!(i < m))),
+				body(panic_text(|| ::equator::assert!(i < m))),
+			);
+		}
+	}
+}
+
+/// A comparison that counts its calls, to check that `==` calls
+/// `PartialEq` on the same pairs on both of its paths.
+#[derive(Clone, Debug)]
+struct Counted<'a>(f64, &'a core::cell::Cell<usize>);
+impl PartialEq for Counted<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		self.1.set(self.1.get() + 1);
+		self.0 == other.0
+	}
+}
+
+/// `==` on column-major views (the column-slice path, #86) and on strided
+/// ones (the per-element path) gives the same answers, with `PartialEq`'s
+/// semantics (NaN unequal to itself, `-0.0 == 0.0`), and stops at the same
+/// first unequal pair in column-major order.
+#[test]
+fn matrix_eq_agrees_on_contiguous_and_strided_views() {
+	let (m, n) = (4usize, 3usize);
+	let val = |i: usize, j: usize| (i * 10 + j) as f64;
+	// Column-major, with padded columns: `row_capacity > nrows` and a
+	// submatrix whose columns are not adjacent.
+	let mut big = Mat::<f64>::zeros(m + 3, n + 1);
+	let a = Mat::<f64>::from_fn(m, n, val);
+	big.as_mut().submatrix_mut(1, 1, m, n).copy_from(a.as_ref());
+	let sub = big.as_ref().submatrix(1, 1, m, n);
+	// Strided: the transpose of a column-major matrix, and a reversed one.
+	let t = Mat::<f64>::from_fn(n, m, |j, i| val(i, j));
+	let strided = t.as_ref().transpose();
+	let rev_src = Mat::<f64>::from_fn(m, n, |i, j| val(m - 1 - i, j));
+	let reversed = rev_src.as_ref().reverse_rows();
+	assert!(sub.col_stride() != m as isize && strided.row_stride() != 1);
+	assert!(reversed.row_stride() == -1);
+	for (l, r) in [
+		(a.as_ref(), sub),
+		(sub, strided),
+		(strided, reversed),
+		(a.as_ref(), reversed),
+	] {
+		assert!(l == r);
+		assert!(r == l);
+	}
+
+	let mut b = a.clone();
+	b[(2, 1)] = -1.0;
+	assert!(a != b && sub != b.as_ref() && strided != b.as_ref());
+
+	// Signed zeros are equal, NaNs are not, on both paths.
+	let z = Mat::<f64>::from_fn(m, n, |_, _| 0.0);
+	let nz = Mat::<f64>::from_fn(m, n, |_, _| -0.0);
+	let nzt = Mat::<f64>::from_fn(n, m, |_, _| -0.0);
+	assert!(z == nz && z.as_ref() == nzt.as_ref().transpose());
+	let nan = Mat::<f64>::from_fn(m, n, |_, _| f64::NAN);
+	let nant = Mat::<f64>::from_fn(n, m, |_, _| f64::NAN);
+	assert!(nan != nan.clone());
+	assert!(nan.as_ref() != nant.as_ref().transpose());
+
+	// The same calls on both paths: up to and including the first unequal
+	// pair, `(2, 1)`, in column-major order.
+	let calls = core::cell::Cell::new(0);
+	let cell = &calls;
+	let c = Mat::from_fn(m, n, |i, j| Counted(val(i, j), cell));
+	let d = Mat::from_fn(m, n, |i, j| {
+		Counted(if (i, j) == (2, 1) { -1.0 } else { val(i, j) }, cell)
+	});
+	let dt = Mat::from_fn(n, m, |j, i| d[(i, j)].clone());
+	assert!(c != d);
+	assert_eq!(calls.replace(0), m + 3);
+	assert!(c.as_ref() != dt.as_ref().transpose());
+	assert_eq!(calls.replace(0), m + 3);
+}
+
+/// `Mat::clone` (column slices, #86) copies every element once, in
+/// column-major order, from a matrix with padded columns, and a panicking
+/// `clone` drops exactly the elements cloned so far.
+#[test]
+fn mat_clone_copies_padded_columns_and_unwinds() {
+	use std::rc::Rc;
+	let (m, n) = (5usize, 3usize);
+	let mut a = Mat::<f64>::with_capacity(m + 4, n);
+	a.resize_with(m, n, |i, j| (i * 10 + j) as f64);
+	assert!(a.col_stride() > m as isize);
+	let b = a.clone();
+	assert!(b == a && b.shape() == (m, n));
+	for j in 0..n {
+		for i in 0..m {
+			assert_eq!(b[(i, j)].to_bits(), a[(i, j)].to_bits());
+		}
+	}
+	assert!(Mat::<f64>::zeros(0, 3).clone().shape() == (0, 3));
+	assert!(Mat::<f64>::zeros(3, 0).clone().shape() == (3, 0));
+
+	// Clones in column-major order, each element once.
+	let order = core::cell::RefCell::new(Vec::new());
+	#[derive(Debug)]
+	struct Logged<'a>(
+		(usize, usize),
+		&'a core::cell::RefCell<Vec<(usize, usize)>>,
+	);
+	impl Clone for Logged<'_> {
+		fn clone(&self) -> Self {
+			self.1.borrow_mut().push(self.0);
+			Logged(self.0, self.1)
+		}
+	}
+	let logged = Mat::from_fn(m, n, |i, j| Logged((i, j), &order));
+	let copy = logged.clone();
+	let want: Vec<_> =
+		(0..n).flat_map(|j| (0..m).map(move |i| (i, j))).collect();
+	assert_eq!(*order.borrow(), want);
+	for j in 0..n {
+		for i in 0..m {
+			assert_eq!(copy[(i, j)].0, (i, j));
+		}
+	}
+
+	// A `clone` that panics on the 8th call: the 7 clones made are dropped,
+	// the source keeps its elements.
+	#[derive(Debug)]
+	struct Fuse(Rc<()>, Rc<core::cell::Cell<usize>>);
+	impl Clone for Fuse {
+		fn clone(&self) -> Self {
+			let k = self.1.get();
+			assert!(k < 7, "fuse");
+			self.1.set(k + 1);
+			Fuse(self.0.clone(), self.1.clone())
+		}
+	}
+	let shared = Rc::new(());
+	let count = Rc::new(core::cell::Cell::new(0));
+	let fused = Mat::from_fn(m, n, |_, _| Fuse(shared.clone(), count.clone()));
+	assert_eq!(Rc::strong_count(&shared), 1 + m * n);
+	let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		fused.clone()
+	}));
+	assert!(r.is_err() && count.get() == 7);
+	assert_eq!(Rc::strong_count(&shared), 1 + m * n);
+}

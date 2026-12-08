@@ -42,6 +42,17 @@ impl<
 			with_dim!(N, l.ncols());
 			let l = l.as_shape(M, N);
 			let r = r.as_shape(M, N);
+			// Both sides column-major: compare the columns as slices (#86).
+			// `[LT] == [RT]` calls `LT: PartialEq<RT>` on each pair in order
+			// and stops at the first unequal one, as the loop below does, so
+			// NaN, signed zeros and any user `PartialEq` compare as before.
+			if let (Some(l), Some(r)) =
+				(l.try_as_col_major(), r.try_as_col_major())
+			{
+				return N
+					.indices()
+					.all(|j| l.col(j).as_slice() == r.col(j).as_slice());
+			}
 			for j in N.indices() {
 				for i in M.indices() {
 					if l[(i, j)] != r[(i, j)] {

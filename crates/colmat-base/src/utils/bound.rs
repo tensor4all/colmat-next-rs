@@ -57,7 +57,7 @@ pub struct Dim<'n> {
 impl PartialEq for Dim<'_> {
 	#[inline(always)]
 	fn eq(&self, other: &Self) -> bool {
-		equator::debug_assert!(self.unbound == other.unbound);
+		hot_debug_assert!(self.unbound == other.unbound);
 		true
 	}
 }
@@ -71,7 +71,7 @@ impl PartialOrd for Dim<'_> {
 impl Ord for Dim<'_> {
 	#[inline(always)]
 	fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-		equator::debug_assert!(self.unbound == other.unbound);
+		hot_debug_assert!(self.unbound == other.unbound);
 		core::cmp::Ordering::Equal
 	}
 }
@@ -132,28 +132,28 @@ impl<I: Index> fmt::Debug for MaybeIdx<'_, I> {
 impl<'n, I: Index> PartialEq<Dim<'n>> for Idx<'n, I> {
 	#[inline(always)]
 	fn eq(&self, other: &Dim<'n>) -> bool {
-		equator::debug_assert!(self.unbound.zx() < other.unbound);
+		hot_debug_assert!(self.unbound.zx() < other.unbound);
 		false
 	}
 }
 impl<'n, I: Index> PartialOrd<Dim<'n>> for Idx<'n, I> {
 	#[inline(always)]
 	fn partial_cmp(&self, other: &Dim<'n>) -> Option<core::cmp::Ordering> {
-		equator::debug_assert!(self.unbound.zx() < other.unbound);
+		hot_debug_assert!(self.unbound.zx() < other.unbound);
 		Some(core::cmp::Ordering::Less)
 	}
 }
 impl<'n, I: Index> PartialEq<Dim<'n>> for IdxInc<'n, I> {
 	#[inline(always)]
 	fn eq(&self, other: &Dim<'n>) -> bool {
-		equator::debug_assert!(self.unbound.zx() <= other.unbound);
+		hot_debug_assert!(self.unbound.zx() <= other.unbound);
 		self.unbound.zx() == other.unbound
 	}
 }
 impl<'n, I: Index> PartialOrd<Dim<'n>> for IdxInc<'n, I> {
 	#[inline(always)]
 	fn partial_cmp(&self, other: &Dim<'n>) -> Option<core::cmp::Ordering> {
-		equator::debug_assert!(self.unbound.zx() <= other.unbound);
+		hot_debug_assert!(self.unbound.zx() <= other.unbound);
 		Some(if self.unbound.zx() == other.unbound {
 			core::cmp::Ordering::Equal
 		} else {

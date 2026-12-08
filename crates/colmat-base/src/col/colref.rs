@@ -283,7 +283,7 @@ impl<'a, T, Rows: Shape, RStride: Stride> ColRef<'a, T, Rows, RStride> {
 	#[inline(always)]
 	#[track_caller]
 	pub(crate) fn at(self, row: Idx<Rows>) -> &'a T {
-		assert!(all(row < self.nrows()));
+		hot_assert!(all(row < self.nrows()));
 		// SAFETY: `row < self.nrows()` was asserted above, which is
 		// `at_unchecked`'s contract.
 		unsafe { self.at_unchecked(row) }
