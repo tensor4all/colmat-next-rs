@@ -79,7 +79,6 @@ fn bits<T: Scalar>(m: &Mat<T>) -> Mat<f64> {
 /// # Panics
 ///
 /// When a check does not hold.
-#[cfg(feature = "threadteam")]
 #[track_caller]
 pub fn runs_on_the_scratch_of_its_estimate_width<T: Scalar, B: Backend<T>>(
 	backend: &B,

@@ -150,12 +150,15 @@
 mod gemmt;
 mod lu;
 mod potrf;
+// the check runs on teams, so it exists with them only
+#[cfg(feature = "threadteam")]
 mod scratch;
 mod swap;
 mod trsm;
 pub use gemmt::*;
 pub use lu::*;
 pub use potrf::*;
+#[cfg(feature = "threadteam")]
 pub use scratch::*;
 pub use swap::*;
 pub use trsm::*;
