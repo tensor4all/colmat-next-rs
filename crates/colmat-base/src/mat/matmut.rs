@@ -1271,7 +1271,7 @@ impl<'a, T, Rows: Shape, Cols: Shape, RStride: Stride, CStride: Stride>
 	#[inline]
 	#[track_caller]
 	pub(crate) fn at_mut(self, row: Idx<Rows>, col: Idx<Cols>) -> &'a mut T {
-		assert!(all(row < self.nrows(), col < self.ncols()));
+		hot_assert!(all(row < self.nrows(), col < self.ncols()));
 		// SAFETY: the assert above checks `row < self.nrows()` and `col <
 		// self.ncols()`, the precondition of `at_mut_unchecked`.
 		unsafe { self.at_mut_unchecked(row, col) }

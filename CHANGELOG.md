@@ -133,6 +133,17 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `colmat-base` (#86, fixes 1–2): the bound checks of the per-element accessors (`at`/`at_mut`
+  of matrices, columns and rows, `ptr_inbounds_at`, `MatRef::row`/`col`, `checked_idx`,
+  `unchecked_idx` and their `_inc` forms, and the comparisons of `Idx`/`IdxInc` with `Dim`)
+  test their condition first and run the same `equator` assertion only when it fails, through
+  the crate-local `hot_assert!`/`hot_debug_assert!`. equator 0.6.0 builds the parts of its
+  message before it tests the condition, which Miri runs on every passing check. The panic
+  message is unchanged. `Mat::clone` reads each source column as a slice, and `==` compares
+  columns as slices when both sides have row stride 1; the strided case keeps the per-element
+  loop. Both call `Clone`/`PartialEq` on the same elements in the same order as before. New tests
+  check the messages against those `main` printed, `==` on contiguous, padded and strided views
+  (NaN, signed zeros, the calls made), and `clone` of padded columns, its order and its unwinding.
 - `colmat-base` (#60, step 1): a new crate holds what backends and drivers share: the views and
   `zip!`, layout copies, `Par`/`ParShape` and the team operations, the cost model, the workspace
   and the host probe (`host`), moved from `colmat-core` without changes to their code. The host

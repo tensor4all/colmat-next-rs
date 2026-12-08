@@ -4,7 +4,7 @@ use crate::internal_prelude::*;
 use crate::row::RowRef;
 use crate::utils::bound::{Dim, Partition};
 use crate::{ContiguousFwd, Idx, IdxInc};
-use equator::{assert, debug_assert};
+use equator::assert;
 use generativity::Guard;
 /// see [`super::MatRef`]
 pub struct Ref<
@@ -485,7 +485,7 @@ impl<'a, T, Rows: Shape, Cols: Shape, RStride: Stride, CStride: Stride>
 		// Safety above), so `(row, 0)` and `(row, col)` are in bounds and, by
 		// the view invariant, both offsets stay inside the view's allocation.
 		unsafe {
-			debug_assert!(all(row < self.nrows(), col < self.ncols()));
+			hot_debug_assert!(all(row < self.nrows(), col < self.ncols()));
 			self.as_ptr()
 				.offset(
 					row.unbound() as isize * self.row_stride().element_stride(),
@@ -755,7 +755,7 @@ impl<'a, T, Rows: Shape, Cols: Shape, RStride: Stride, CStride: Stride>
 	#[inline]
 	#[track_caller]
 	pub(crate) fn at(self, row: Idx<Rows>, col: Idx<Cols>) -> &'a T {
-		assert!(all(row < self.nrows(), col < self.ncols()));
+		hot_assert!(all(row < self.nrows(), col < self.ncols()));
 		// SAFETY: `(row, col)` is in bounds (asserted above).
 		unsafe { self.at_unchecked(row, col) }
 	}
@@ -1192,7 +1192,7 @@ impl<'a, T, Rows: Shape, Cols: Shape, RStride: Stride, CStride: Stride>
 	#[inline]
 	#[track_caller]
 	pub fn row(self, i: Idx<Rows>) -> RowRef<'a, T, Cols, CStride> {
-		assert!(i < self.nrows());
+		hot_assert!(i < self.nrows());
 		// SAFETY: `i < nrows` (asserted above), so element `j` of the row, at
 		// offset `j * col_stride` from `ptr_at(i, 0)` (the address of `(i, 0)`
 		// when `ncols > 0`), is `(i, j)` of `self`, covered by the view
@@ -1214,7 +1214,7 @@ impl<'a, T, Rows: Shape, Cols: Shape, RStride: Stride, CStride: Stride>
 	#[inline]
 	#[track_caller]
 	pub fn col(self, j: Idx<Cols>) -> ColRef<'a, T, Rows, RStride> {
-		assert!(j < self.ncols());
+		hot_assert!(j < self.ncols());
 		// SAFETY: `j < ncols` (asserted above), so element `i` of the column,
 		// at offset `i * row_stride` from `ptr_at(0, j)` (the address of `(0,
 		// j)` when `nrows > 0`), is `(i, j)` of `self`, covered by the view

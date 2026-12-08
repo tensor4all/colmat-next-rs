@@ -766,13 +766,19 @@ impl<T, Rows: Shape, Cols: Shape> Mat<T, Rows, Cols> {
 impl<T: Clone, Rows: Shape, Cols: Shape> Clone for Own<T, Rows, Cols> {
 	#[inline]
 	fn clone(&self) -> Self {
-		let __self__ = Mat::from_inner_ref(self);
-		with_dim!(M, __self__.nrows().unbound());
-		with_dim!(N, __self__.ncols().unbound());
-		let this = __self__.as_ref().as_shape(M, N);
-		Mat::from_fn(this.nrows(), this.ncols(), |i, j| this.at(i, j).clone())
-			.into_shape(__self__.nrows(), __self__.ncols())
-			.0
+		let this = Mat::from_inner_ref(self);
+		// `from_fn` fills column by column, top to bottom, so each column of
+		// `this` is taken as a slice once (an `Own`'s columns are contiguous)
+		// and its elements are read by slice index, in the order and with the
+		// `clone` calls of the per-element `at` this replaces (#86).
+		let mut col: (usize, &[T]) = (usize::MAX, &[]);
+		Mat::from_fn(this.nrows(), this.ncols(), |i, j| {
+			if col.0 != j.unbound() {
+				col = (j.unbound(), this.col_as_slice(j));
+			}
+			col.1[i.unbound()].clone()
+		})
+		.0
 	}
 }
 impl<T: core::fmt::Debug, Rows: Shape, Cols: Shape> core::fmt::Debug

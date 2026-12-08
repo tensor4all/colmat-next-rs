@@ -1,7 +1,6 @@
 use super::*;
 use crate::utils::bound::{Array, Dim, Partition};
 use crate::{ContiguousFwd, Idx, IdxInc};
-use equator::{assert, debug_assert};
 /// see [`super::RowMut`]
 pub struct Mut<'a, T, Cols = usize, CStride = isize> {
 	pub(crate) trans: ColMut<'a, T, Cols, CStride>,
@@ -160,7 +159,7 @@ impl<'a, T, Cols: Shape, CStride: Stride> RowMut<'a, T, Cols, CStride> {
 		// SAFETY: the caller upholds this function's contract (# Safety
 		// above): `col < self.ncols()`, which is `self.trans.nrows()`.
 		unsafe {
-			debug_assert!(all(col < self.ncols()));
+			hot_debug_assert!(all(col < self.ncols()));
 			self.trans.ptr_inbounds_at(col)
 		}
 	}
@@ -403,7 +402,7 @@ impl<'a, T, Cols: Shape, CStride: Stride> RowMut<'a, T, Cols, CStride> {
 		// SAFETY: the caller upholds this function's contract (# Safety
 		// above): `col < self.ncols()`, which is `self.trans.nrows()`.
 		unsafe {
-			debug_assert!(all(col < self.ncols()));
+			hot_debug_assert!(all(col < self.ncols()));
 			self.trans.ptr_inbounds_at_mut(col)
 		}
 	}
@@ -474,7 +473,7 @@ impl<'a, T, Cols: Shape, CStride: Stride> RowMut<'a, T, Cols, CStride> {
 	#[inline(always)]
 	#[track_caller]
 	pub(crate) fn at_mut(self, col: Idx<Cols>) -> &'a mut T {
-		assert!(all(col < self.ncols()));
+		hot_assert!(all(col < self.ncols()));
 		// SAFETY: `col < self.ncols()` (checked above).
 		unsafe { self.at_mut_unchecked(col) }
 	}

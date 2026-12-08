@@ -1,7 +1,7 @@
 use super::*;
 use crate::utils::bound::{Array, Dim, Partition};
 use crate::{ContiguousFwd, Idx, IdxInc};
-use equator::{assert, debug_assert};
+use equator::assert;
 /// see [`super::RowRef`]
 pub struct Ref<'a, T, Cols = usize, CStride = isize> {
 	pub(crate) trans: ColRef<'a, T, Cols, CStride>,
@@ -162,7 +162,7 @@ impl<'a, T, Cols: Shape, CStride: Stride> RowRef<'a, T, Cols, CStride> {
 		// SAFETY: the caller upholds this function's contract (# Safety
 		// above): `col < self.ncols()`, which is `self.trans.nrows()`.
 		unsafe {
-			debug_assert!(all(col < self.ncols()));
+			hot_debug_assert!(all(col < self.ncols()));
 			self.trans.ptr_inbounds_at(col)
 		}
 	}
@@ -245,7 +245,7 @@ impl<'a, T, Cols: Shape, CStride: Stride> RowRef<'a, T, Cols, CStride> {
 	#[inline(always)]
 	#[track_caller]
 	pub(crate) fn at(self, col: Idx<Cols>) -> &'a T {
-		assert!(all(col < self.ncols()));
+		hot_assert!(all(col < self.ncols()));
 		// SAFETY: `col < self.ncols()` (checked above).
 		unsafe { self.at_unchecked(col) }
 	}

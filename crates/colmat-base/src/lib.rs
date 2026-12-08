@@ -82,6 +82,40 @@ use colmat_traits::*;
 #[allow(unused_imports)]
 use equator::{assert, debug_assert};
 
+// `equator::assert!` for the per-element accessors (#86). equator 0.6.0
+// builds the parts of its failure message before it tests the condition,
+// which an optimised build removes but Miri runs on every passing check. These
+// test the condition first and run the same `equator::assert!`, with the same
+// tokens at the same call site, only when it fails, so the panic message is
+// unchanged. The condition is a pure comparison, evaluated a second time only
+// on that path. Crate-local; the other assertions keep `equator`'s macros.
+macro_rules! hot_assert {
+    (all($($cond:tt)*)) => {
+        if !hot_all!($($cond)*) {
+            ::equator::assert!(all($($cond)*))
+        }
+    };
+    ($($cond:tt)*) => {
+        if !($($cond)*) {
+            ::equator::assert!($($cond)*)
+        }
+    };
+}
+// `hot_assert!` when `debug_assertions` is on, as `equator::debug_assert!`.
+macro_rules! hot_debug_assert {
+    ($($cond:tt)*) => {
+        if cfg!(debug_assertions) {
+            hot_assert!($($cond)*)
+        }
+    };
+}
+// The conditions of `all(..)`, joined with `&&`.
+macro_rules! hot_all {
+    ($($cond:expr),+ $(,)?) => {
+        true $(&& ($cond))+
+    };
+}
+
 pub use colmat_traits::{c32, c64};
 
 #[doc(hidden)]
@@ -674,14 +708,14 @@ pub trait Shape:
 	/// checks if the index is valid, and panics otherwise
 	#[inline(always)]
 	fn checked_idx(self, idx: usize) -> Idx<Self> {
-		equator::assert!(idx < self.unbound());
+		hot_assert!(idx < self.unbound());
 		// SAFETY: asserted just above.
 		unsafe { Idx::<Self>::new_unbound(idx) }
 	}
 	/// checks if the index is valid, and panics otherwise
 	#[inline(always)]
 	fn checked_idx_inc(self, idx: usize) -> IdxInc<Self> {
-		equator::assert!(idx <= self.unbound());
+		hot_assert!(idx <= self.unbound());
 		// SAFETY: asserted just above.
 		unsafe { IdxInc::<Self>::new_unbound(idx) }
 	}
@@ -690,7 +724,7 @@ pub trait Shape:
 	/// the index must be valid
 	#[inline(always)]
 	unsafe fn unchecked_idx(self, idx: usize) -> Idx<Self> {
-		equator::debug_assert!(idx < self.unbound());
+		hot_debug_assert!(idx < self.unbound());
 		// SAFETY: the caller guarantees `idx < n`.
 		unsafe { Idx::<Self>::new_unbound(idx) }
 	}
@@ -699,7 +733,7 @@ pub trait Shape:
 	/// the index must be valid
 	#[inline(always)]
 	unsafe fn unchecked_idx_inc(self, idx: usize) -> IdxInc<Self> {
-		equator::debug_assert!(idx <= self.unbound());
+		hot_debug_assert!(idx <= self.unbound());
 		// SAFETY: the caller guarantees `idx <= n`.
 		unsafe { IdxInc::<Self>::new_unbound(idx) }
 	}

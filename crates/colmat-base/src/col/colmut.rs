@@ -559,7 +559,7 @@ impl<'a, T, Rows: Shape, RStride: Stride> ColMut<'a, T, Rows, RStride> {
 	#[inline(always)]
 	#[track_caller]
 	pub(crate) fn at_mut(self, row: Idx<Rows>) -> &'a mut T {
-		assert!(all(row < self.nrows()));
+		hot_assert!(all(row < self.nrows()));
 		// SAFETY: `row < self.nrows()` was asserted above, which is
 		// `at_mut_unchecked`'s contract.
 		unsafe { self.at_mut_unchecked(row) }
