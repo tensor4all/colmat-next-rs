@@ -738,3 +738,64 @@ fn mat_clone_copies_padded_columns_and_unwinds() {
 	assert!(r.is_err() && count.get() == 7);
 	assert_eq!(Rc::strong_count(&shared), 1 + m * n);
 }
+
+/// The padding check (#86, fix 4) flags a write to any slot outside the view,
+/// before, between and after the view's elements, and to no slot inside it.
+/// Which slots are inside is found through the view, not through the
+/// offsets the check computes.
+#[test]
+fn the_padding_check_flags_every_slot_outside_the_view() {
+	use crate::test_support::{Strided, layouts};
+	const PAD: f64 = -7.5;
+	let mut shapes: Vec<(usize, usize, (isize, isize))> = Vec::new();
+	for (m, n) in [(0, 3), (3, 0), (1, 1), (3, 4), (4, 2)] {
+		for l in layouts(m, n) {
+			shapes.push((m, n, l));
+		}
+	}
+	// padded columns, rows stored before columns, negative strides, and
+	// lines that interleave (the sorted fallback)
+	shapes.extend([
+		(3, 2, (1, 5)),
+		(2, 3, (3, 1)),
+		(3, 3, (-3, -10)),
+		(3, 3, (2, 3)),
+	]);
+	for (m, n, l) in shapes {
+		let mut probe = Strided::new(m, n, l, PAD, |_, _| 0.0);
+		let mut view = probe.view_mut();
+		for j in 0..n {
+			for i in 0..m {
+				view[(i, j)] = 1.0;
+			}
+		}
+		let inside: Vec<bool> =
+			probe.slots_mut().iter().map(|slot| *slot == 1.0).collect();
+		assert_eq!(inside.iter().filter(|b| **b).count(), m * n);
+		Strided::new(m, n, l, PAD, |_, _| 0.0)
+			.assert_padding_untouched("clean");
+		for (k, inside) in inside.into_iter().enumerate() {
+			let mut s = Strided::new(m, n, l, PAD, |_, _| 0.0);
+			s.slots_mut()[k] = 2.0;
+			let r =
+				std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+					s.assert_padding_untouched("probe")
+				}));
+			if inside {
+				assert!(
+					r.is_ok(),
+					"{m}x{n} {l:?}: slot {k} is inside the view"
+				);
+			} else {
+				let msg = r.unwrap_err();
+				let msg = msg.downcast_ref::<String>().unwrap();
+				assert!(
+					msg.contains(&format!(
+						"probe: slot {k} outside the view was written"
+					)),
+					"{m}x{n} {l:?}: {msg}"
+				);
+			}
+		}
+	}
+}
