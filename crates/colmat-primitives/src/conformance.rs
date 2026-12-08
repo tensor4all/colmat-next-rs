@@ -40,7 +40,7 @@
 //! - **validation before writing** ([`gemm_run_checks_its_inputs`]): `gemm_run` panics, and
 //!   leaves `dst` as it was, on views of another call, on a `Par` of another shape, and on an
 //!   empty stack when the plan needs scratch (§5.4); the driver panics on mismatched shapes. A
-//!   stack only slightly short is not tried: a [`StackReq`](dyn_stack::StackReq) counts the
+//!   stack only slightly short is not tried: a [`StackReq`] counts the
 //!   worst case of its alignment, so an aligned buffer a little shorter may still hold it.
 //!
 //! For the triangular-output product ([`Backend::gemmt_run`], #66), the same five checks
@@ -150,11 +150,16 @@
 mod gemmt;
 mod lu;
 mod potrf;
+// the check runs on teams, so it exists with them only
+#[cfg(feature = "threadteam")]
+mod scratch;
 mod swap;
 mod trsm;
 pub use gemmt::*;
 pub use lu::*;
 pub use potrf::*;
+#[cfg(feature = "threadteam")]
+pub use scratch::*;
 pub use swap::*;
 pub use trsm::*;
 
@@ -166,7 +171,41 @@ use alloc::format;
 use alloc::vec::Vec;
 use colmat_base::test_support::{Strided, layouts};
 use colmat_traits::{Complex, ComplexField, c32, c64};
+use dyn_stack::StackReq;
 use dyn_stack::{MemBuffer, MemStack};
+
+/// The stack a run of a family's plan takes: its scratch on the caller-backed route at the
+/// plan's estimate width (`ScratchReq::caller_backed`, #79).
+macro_rules! family_stack {
+	($($name:ident: $plan:ident, $scratch:ident, $estimate:ident;)*) => {$(
+		pub(crate) fn $name<T: ComplexField, B: Backend<T>>(
+			backend: &B,
+			plan: &B::$plan,
+		) -> StackReq {
+			backend
+				.$scratch(plan)
+				.caller_backed(backend.$estimate(plan).width)
+		}
+	)*};
+}
+
+family_stack! {
+	gemmt_stack: GemmtPlan, gemmt_scratch, gemmt_estimate;
+	trsm_stack: TrsmPlan, trsm_scratch, trsm_estimate;
+	potrf_leaf_stack: PotrfLeafPlan, potrf_leaf_scratch, potrf_leaf_estimate;
+	swap_rows_stack: SwapRowsPlan, swap_rows_scratch, swap_rows_estimate;
+	lu_leaf_stack: LuLeafPlan, lu_leaf_scratch, lu_leaf_estimate;
+}
+
+/// [`family_stack`]'s for the product, whose query also takes the largest domain width: the
+/// plan's width, the participants being one domain on the caller-backed route.
+pub(crate) fn gemm_stack<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &B::GemmPlan,
+) -> StackReq {
+	let width = backend.gemm_estimate(plan).width;
+	backend.gemm_scratch(plan, width).caller_backed(width)
+}
 
 /// What the suite needs of a scalar: a value from two `f64`, its two components as `f64`, and
 /// its precision. Implemented here for `f32`, `f64`, `c32` and `c64`; another scalar implements
@@ -344,7 +383,7 @@ fn check<T: Scalar, B: Backend<T>>(
 	match entry {
 		Entry::Run => {
 			let plan = plan();
-			let mut buf = MemBuffer::new(backend.gemm_scratch(&plan));
+			let mut buf = MemBuffer::new(gemm_stack(backend, &plan));
 			backend.gemm_run(
 				&plan,
 				dst.view_mut(),
@@ -370,13 +409,10 @@ fn check<T: Scalar, B: Backend<T>>(
 			Par::Seq,
 		),
 		Entry::Driver => {
-			let mut buf = MemBuffer::new(on::matmul_scratch(
-				backend,
-				m,
-				n,
-				k,
-				ParShape::Seq,
-			));
+			let mut buf = MemBuffer::new(
+				on::matmul_scratch(backend, m, n, k, ParShape::Seq)
+					.caller_backed(1),
+			);
 			on::matmul_with_scratch(
 				backend,
 				dst.view_mut(),
@@ -576,7 +612,7 @@ pub fn gemm_plan_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
 				"{m}x{n}x{k} {par:?}: two estimates of one plan differ"
 			);
 			assert!(
-				backend.gemm_scratch(&p) == backend.gemm_scratch(&p),
+				gemm_stack(backend, &p) == gemm_stack(backend, &p),
 				"{m}x{n}x{k} {par:?}: two scratch queries of one plan differ"
 			);
 		}
@@ -627,13 +663,10 @@ fn team_product<T: Scalar, B: Backend<T>>(
 	let mut dst = Mat::<T>::zeros(m, n);
 	let mut go = |par: Par<'_>| {
 		if stacked {
-			let mut buf = MemBuffer::new(on::matmul_scratch(
-				backend,
-				m,
-				n,
-				k,
-				par.shape(),
-			));
+			let mut buf = MemBuffer::new(
+				on::matmul_scratch(backend, m, n, k, par.shape())
+					.caller_backed(par.degree()),
+			);
 			on::matmul_with_scratch(
 				backend,
 				&mut dst,
@@ -782,7 +815,7 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 	let attempt =
 		|plan: &B::GemmPlan, rows: usize, empty: bool, par: Par<'_>| {
 			let mut dst = before.as_ref().subrows(0, rows).to_owned();
-			let req = backend.gemm_scratch(plan);
+			let req = gemm_stack(backend, plan);
 			let mut buf = MemBuffer::new(req);
 			let len = if empty { 0 } else { req.size_bytes() };
 			let lhs = a.as_ref().subrows(0, rows);
@@ -838,7 +871,7 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 	for &width in widths {
 		let run = |par: Par<'_>| {
 			let plan = backend.gemm_plan(call, par.shape());
-			if backend.gemm_scratch(&plan).size_bytes() == 0 {
+			if gemm_stack(backend, &plan).size_bytes() == 0 {
 				return None;
 			}
 			Some(attempt(&plan, m, true, par))
@@ -998,6 +1031,14 @@ macro_rules! backend_conformance_tests {
 				#[test]
 				fn lu_leaf_plan_is_a_function_of_its_inputs() {
 					$crate::conformance::lu_leaf_plan_is_a_function_of_its_inputs::<
+						Scalar,
+						_,
+					>(&$backend);
+				}
+				#[test]
+				#[cfg_attr(miri, ignore = "threadteam's pool does not run under Miri")]
+				fn runs_on_the_scratch_of_its_estimate_width() {
+					$crate::conformance::runs_on_the_scratch_of_its_estimate_width::<
 						Scalar,
 						_,
 					>(&$backend);

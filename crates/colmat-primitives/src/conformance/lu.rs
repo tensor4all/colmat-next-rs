@@ -4,7 +4,7 @@
 //! The residual bound and the matrices are described in the [suite's
 //! documentation](crate::conformance).
 
-use super::{Rng, Scalar, abs};
+use super::{Rng, Scalar, abs, lu_leaf_stack};
 use crate::backend::{Backend, LuLeafCall};
 use crate::lu::lu_leaf;
 use crate::{Mat, Par, ParShape};
@@ -52,7 +52,7 @@ fn factor<T: Scalar, B: Backend<T>>(
 	let n_trans = match entry {
 		Entry::Run => {
 			let plan = backend.lu_leaf_plan(call, ParShape::Seq);
-			let mut buf = MemBuffer::new(backend.lu_leaf_scratch(&plan));
+			let mut buf = MemBuffer::new(lu_leaf_stack(backend, &plan));
 			backend.lu_leaf_run(
 				&plan,
 				view,
@@ -470,7 +470,7 @@ pub fn lu_leaf_plan_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
 				"{call:?} {par:?}: two estimates of one plan differ"
 			);
 			assert!(
-				backend.lu_leaf_scratch(&p) == backend.lu_leaf_scratch(&p),
+				lu_leaf_stack(backend, &p) == lu_leaf_stack(backend, &p),
 				"{call:?} {par:?}: two scratch queries of one plan differ"
 			);
 		}
@@ -514,7 +514,7 @@ pub fn lu_leaf_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 			.submatrix(0, 0, rows, n)
 			.transpose()
 			.to_owned();
-		let req = backend.lu_leaf_scratch(plan);
+		let req = lu_leaf_stack(backend, plan);
 		let mut buf = MemBuffer::new(req);
 		let size = if empty { 0 } else { req.size_bytes() };
 		let mut trans = vec![0usize; len];
@@ -614,7 +614,7 @@ pub fn lu_leaf_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 	);
 	let row_major = LuLeafCall::new(m, n, start, end, rcs, 1);
 	let plan_rm = backend.lu_leaf_plan(row_major, ParShape::Seq);
-	if backend.lu_leaf_scratch(&plan_rm).size_bytes() != 0 {
+	if lu_leaf_stack(backend, &plan_rm).size_bytes() != 0 {
 		let (panicked, a) = go(&plan_rm, m, panel, true, true);
 		assert!(
 			panicked && unchanged(&a),

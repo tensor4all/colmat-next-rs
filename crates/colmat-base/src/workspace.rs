@@ -42,6 +42,11 @@ use colmat_traits::ComplexField;
 use core::marker::PhantomData;
 pub use dyn_stack::{MemBuffer, MemStack, StackReq};
 
+mod scratch;
+pub use scratch::{
+	CallerBacked, REGION_ALIGN, ScratchReq, carve, region_bytes, take_region,
+};
+
 /// The column stride an owned matrix with `nrows` rows gets: the row capacity is rounded up so
 /// the byte stride is a multiple of the element alignment (`matown::align_for`), so a
 /// `505 x 505` f64 matrix has a 512-row stride. The padding only exists for a `T` without drop

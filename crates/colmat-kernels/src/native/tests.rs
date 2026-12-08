@@ -31,7 +31,7 @@ fn matmul_scratch<T: TestScalar>(
 	n: usize,
 	k: usize,
 	par: ParShape,
-) -> StackReq {
+) -> colmat_base::workspace::ScratchReq {
 	on::matmul_scratch(&T::BACKEND, m, n, k, par)
 }
 
@@ -186,7 +186,9 @@ fn entries_agree() {
 	let b = Mat::<c64>::from_fn(4, 5, |_, _| c64::new(rng.next(), rng.next()));
 	let alpha = c64::new(0.5, -1.25);
 	let mut want = Mat::<c64>::zeros(6, 5);
-	let mut buf = MemBuffer::new(matmul_scratch::<c64>(6, 5, 4, ParShape::Seq));
+	let mut buf = MemBuffer::new(
+		matmul_scratch::<c64>(6, 5, 4, ParShape::Seq).caller_backed(1),
+	);
 	matmul_with_scratch(
 		&mut want,
 		Accum::Replace,
@@ -228,37 +230,37 @@ fn the_team_shapes_run_on_a_team_f64() {
 		let a = Mat::<f64>::from_fn(m, k, |_, _| rng.next());
 		let b = Mat::<f64>::from_fn(k, n, |_, _| rng.next());
 		for stacked in [false, true] {
-			let on_a_team =
-				(2..=8).any(|width| {
-					with_team(width, |par| {
-						let mut dst = Mat::<f64>::zeros(m, n);
-						stats::enable(true);
-						let _ = stats::take();
-						if stacked {
-							let mut buf = MemBuffer::new(
-								matmul_scratch::<f64>(m, n, k, par.shape()),
-							);
-							matmul_with_scratch(
-								&mut dst,
-								Accum::Replace,
-								&a,
-								Conj::No,
-								&b,
-								Conj::No,
-								1.5,
-								par,
-								MemStack::new(&mut buf),
-							);
-						} else {
-							matmul(&mut dst, Accum::Replace, &a, &b, 1.5, par);
-						}
-						stats::enable(false);
-						let s = stats::take();
-						s.run.iter().skip(2).sum::<usize>()
-							+ s.split.iter().skip(2).sum::<usize>()
-							> 0
-					})
-				});
+			let on_a_team = (2..=8).any(|width| {
+				with_team(width, |par| {
+					let mut dst = Mat::<f64>::zeros(m, n);
+					stats::enable(true);
+					let _ = stats::take();
+					if stacked {
+						let mut buf = MemBuffer::new(
+							matmul_scratch::<f64>(m, n, k, par.shape())
+								.caller_backed(par.degree()),
+						);
+						matmul_with_scratch(
+							&mut dst,
+							Accum::Replace,
+							&a,
+							Conj::No,
+							&b,
+							Conj::No,
+							1.5,
+							par,
+							MemStack::new(&mut buf),
+						);
+					} else {
+						matmul(&mut dst, Accum::Replace, &a, &b, 1.5, par);
+					}
+					stats::enable(false);
+					let s = stats::take();
+					s.run.iter().skip(2).sum::<usize>()
+						+ s.split.iter().skip(2).sum::<usize>()
+						> 0
+				})
+			});
 			assert!(
 				on_a_team,
 				"{m}x{n}x{k} stacked {stacked}: the team path did not run at any width"
@@ -358,12 +360,14 @@ fn team_matvec_depth_split<T: TestScalar>() {
 					let mut d = d0.clone();
 					let mut dt = Mat::<T>::from_fn(1, m, |_, i| d0[(i, 0)]);
 					let ran = with_team(width, |par| {
-						let mut buf =
-							dyn_stack::MemBuffer::new(if rhs_row_major {
+						let mut buf = dyn_stack::MemBuffer::new(
+							if rhs_row_major {
 								matmul_scratch::<T>(1, m, k, par.shape())
 							} else {
 								matmul_scratch::<T>(m, 1, k, par.shape())
-							});
+							}
+							.caller_backed(par.degree()),
+						);
 						stats::enable(true);
 						let _ = stats::take();
 						if rhs_row_major {
@@ -567,13 +571,20 @@ fn planned_product_is_mains<T: TestScalar>(
 					let w = if nrow * ncol == 1 { 1 } else { mains };
 					assert_eq!(plan.width(), w, "{ctx}");
 				}
-				let ours = T::BACKEND.gemm_scratch(&plan);
+				// the stack a run takes: `per_member` at the participants that run a tile
+				let members = T::BACKEND.gemm_estimate(&plan).width;
+				let ours = T::BACKEND
+					.gemm_scratch(&plan, members)
+					.caller_backed(members);
 				let theirs = main_path::native_scratch::<T>(m, n, k, shape);
+				// main's request counted in the same unit: a region rounds to 64 bytes and holds
+				// the alignment beyond 64 (`region_bytes`)
+				let theirs_bytes = colmat_base::workspace::region_bytes(theirs);
 				assert!(
-					ours.size_bytes() <= theirs.size_bytes(),
-					"{ctx}: scratch {} > main's {}",
+					ours.size_bytes() <= theirs_bytes,
+					"{ctx}: scratch {} > main's {} (as a region)",
 					ours.size_bytes(),
-					theirs.size_bytes()
+					theirs_bytes
 				);
 				for stacked in [false, true] {
 					let mut planned = d.clone();
@@ -764,13 +775,16 @@ fn a_large_gemmt_runs_on_the_team() {
 	for stacked in [false, true] {
 		let ran = with_team(4, |par| {
 			let mut dst = Mat::<f64>::zeros(n, n);
-			let mut buf = MemBuffer::new(gemmt_scratch::<f64, _>(
-				&NativeBackend,
-				n,
-				k,
-				false,
-				par.shape(),
-			));
+			let mut buf = MemBuffer::new(
+				gemmt_scratch::<f64, _>(
+					&NativeBackend,
+					n,
+					k,
+					false,
+					par.shape(),
+				)
+				.caller_backed(par.degree()),
+			);
 			stats::enable(true);
 			let _ = stats::take();
 			if stacked {
@@ -959,7 +973,8 @@ fn the_staged_solve_is_bitwise_the_in_place_one() {
 				let solve = |stage: bool| {
 					let plan =
 						SolvePlan::new::<T>(call, ParShape::Seq, 1.0, stage);
-					let req = solve_scratch::<T, _>(&NativeBackend, &plan);
+					let req = solve_scratch::<T, _>(&NativeBackend, &plan)
+						.caller_backed(plan.estimate().width);
 					let mut x = b();
 					let mut buf = MemBuffer::new(req);
 					run_solve(
@@ -1025,14 +1040,17 @@ fn a_large_trsm_runs_on_the_team() {
 		for stacked in [false, true] {
 			let ran = with_team(4, |par| {
 				let mut x = b.clone();
-				let mut buf = MemBuffer::new(trsm_scratch::<f64, _>(
-					&NativeBackend,
-					Triangular::Lower,
-					n,
-					k,
-					(1, n as isize),
-					par.shape(),
-				));
+				let mut buf = MemBuffer::new(
+					trsm_scratch::<f64, _>(
+						&NativeBackend,
+						Triangular::Lower,
+						n,
+						k,
+						(1, n as isize),
+						par.shape(),
+					)
+					.caller_backed(par.degree()),
+				);
 				stats::enable(true);
 				let _ = stats::take();
 				if stacked {
@@ -1122,7 +1140,7 @@ fn the_staged_leaf_is_bitwise_the_column_major_one() {
 			);
 			assert!(!backend.potrf_leaf_plan(col, ParShape::Seq).stages());
 			assert!(
-				backend.potrf_leaf_scratch(&staged).size_bytes()
+				backend.potrf_leaf_scratch(&staged).per_member.size_bytes()
 					>= core::mem::size_of::<T>() * n * n,
 				"{name} {n}: the scratch does not hold the staging buffer"
 			);

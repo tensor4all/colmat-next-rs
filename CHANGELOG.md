@@ -144,6 +144,56 @@ All notable changes are recorded here. The format follows
   loop. Both call `Clone`/`PartialEq` on the same elements in the same order as before. New tests
   check the messages against those `main` printed, `==` on contiguous, padded and strided views
   (NaN, signed zeros, the calls made), and `clone` of padded columns, its order and its unwinding.
+- `colmat-base`, `colmat-primitives`, `colmat-kernels`, `colmat-lapack`, `colmat-core` (#79,
+  stage 1; breaking): scratch queries return `ScratchReq` instead of `StackReq`, as specified
+  in `tensor4all-meta` `docs/design/numa-workspace-v1.md` §6.1 and agreed on #79. This applies
+  to every family of `Backend<T>` and to the drivers' queries (`matmul_scratch`,
+  `gemmt_scratch`, `trsm_scratch`, `llt_in_place_scratch`, `llt_solve_in_place_scratch` and
+  the `colmat-core` entries).
+  - **`ScratchReq` and its helpers.** `ScratchReq` (in `colmat_base::workspace`) holds three
+    classes: `shared` (once per invocation), `per_domain` (once per L3 domain; empty until
+    GEMM's team-driven entry) and `per_member` (once per participant). Its helpers are
+    `EMPTY`, `new`, `shared`, `per_member`, and `or` and `and`, which compose each class on
+    its own.
+  - **The caller-backed route (§6.3).** `caller_backed(width)` gives the stack that route
+    takes. It holds `shared`, then `per_domain` once, then `per_member` once per participant,
+    each in its own region on a 64-byte boundary. `region_bytes`, `carve`, `take_region` and
+    `CallerBacked::split` cut that stack.
+  - **The runs.** The run entries keep their signatures. `stack` now holds the plan's
+    `ScratchReq` caller-backed at the plan's estimate width, and a run uses at most that many
+    participants. A participant runs its tiles one after the other in its own `per_member`
+    slot. The drivers take their scratch caller-backed at the degree of their `Par`.
+  - **Changes to `Backend<T>`.**
+    - `gemm_scratch` takes `max_domain_width` now, so that GEMM's team-driven entry does not
+      change the signature a second time. It has no effect in stage 1.
+    - The defaults of the `*_run_alloc` entries allocate the caller-backed stack.
+  - **The classes of the existing buffers.**
+    - The leaves' buffers are `per_member`: the POTRF leaf's roots and staging buffer, and
+      the LU leaf's staging buffer.
+    - The POTRF leaf's staging buffer is taken uninitialised (item 6, option (a) on #79). The
+      copy writes the lower triangle. The kernel reads the strictly upper part of each
+      batch's diagonal block, and only that part is set to zero, before the kernel runs; the
+      whole buffer was zero-filled before.
+    - The packed product's packing memory is `per_member`, sized for the largest tile.
+    - The matrix-vector partial sums are `shared`.
+    - The TRSM staging buffer is `shared`.
+    - Children that run at once (the TRSM flat split, the joins of GEMMT and TRSM) each get a
+      region of their own: `shared` added up, `per_member` the largest.
+  - **Memory.** The product's request no longer grows with its tiles. It was one part per
+    tile, and is now one slot per participant that runs a tile (`TilePlan::members`, also the
+    product's estimate width). A TRSM of many right-hand sides on a team of `w`, on a backend
+    that asks a fixed amount per tile, now reserves at most `w + 1` tiles; #72 had capped it
+    at `2·w`.
+  - **New helpers in `colmat-base`.**
+    - `utils::thread::for_each_with_scratch` and `for_each_scratch_bytes` deal items with one
+      part of a scratch per participant.
+    - `utils::team::for_each_child_with_scratch` and `dealt_bytes` are the same on a team.
+  - **Conformance suite.** The new check `runs_on_the_scratch_of_its_estimate_width` covers
+    GEMM, GEMMT and TRSM on `Par::Seq` and teams of 2 to 6:
+    - a stack caller-backed at the plan's estimate width serves the run;
+    - a larger stack gives the same bits;
+    - a stack one participant short panics before the output changes.
+
 - `colmat-base` (#60, step 1): a new crate holds what backends and drivers share: the views and
   `zip!`, layout copies, `Par`/`ParShape` and the team operations, the cost model, the workspace
   and the host probe (`host`), moved from `colmat-core` without changes to their code. The host

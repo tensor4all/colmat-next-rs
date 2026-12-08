@@ -42,6 +42,7 @@ use crate::utils::bound::Dim;
 use crate::utils::simd::{SimdCtx, SimdOps, dispatch};
 use crate::utils::thread::Producer;
 use crate::{Accum, Conj, ContiguousFwd, Par, ParShape};
+use colmat_base::workspace::ScratchReq;
 use colmat_traits::ComplexField;
 use colmat_traits::math_utils::zero;
 use colmat_traits::pulp::{Simd, WithSimd};
@@ -733,8 +734,8 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	}
 
 	#[inline]
-	fn gemm_scratch(&self, _: &TilePlan) -> StackReq {
-		StackReq::EMPTY
+	fn gemm_scratch(&self, _: &TilePlan, _: usize) -> ScratchReq {
+		ScratchReq::EMPTY
 	}
 
 	#[inline]
@@ -772,7 +773,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// Empty: the generic product takes no scratch, nor does the recursion (its buffers of
 	/// order 16 are on the call stack), apart from the depth split of a matrix-vector product,
 	/// which a triangle never runs (its blocks have at least 8 rows and columns).
-	fn gemmt_scratch(&self, plan: &RecursivePlan) -> StackReq {
+	fn gemmt_scratch(&self, plan: &RecursivePlan) -> ScratchReq {
 		recursive_scratch::<T, _>(self, plan)
 	}
 
@@ -823,7 +824,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 
 	/// Empty apart from the depth split of a matrix-vector product of one right-hand side: the
 	/// generic product takes no scratch otherwise, and the plan does not stage.
-	fn trsm_scratch(&self, plan: &SolvePlan) -> StackReq {
+	fn trsm_scratch(&self, plan: &SolvePlan) -> ScratchReq {
 		solve_scratch::<T, _>(self, plan)
 	}
 
@@ -857,7 +858,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	}
 
 	/// The square roots of the pivots.
-	fn potrf_leaf_scratch(&self, plan: &LeafPlan) -> StackReq {
+	fn potrf_leaf_scratch(&self, plan: &LeafPlan) -> ScratchReq {
 		leaf_scratch::<T>(plan)
 	}
 
@@ -894,8 +895,8 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 
 	/// Empty: a swap moves elements in place.
 	#[inline]
-	fn swap_rows_scratch(&self, _: &SwapPlan) -> StackReq {
-		StackReq::EMPTY
+	fn swap_rows_scratch(&self, _: &SwapPlan) -> ScratchReq {
+		ScratchReq::EMPTY
 	}
 
 	#[inline]
@@ -927,7 +928,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	}
 
 	/// Empty: the plan does not stage.
-	fn lu_leaf_scratch(&self, plan: &LuLeafPlan) -> StackReq {
+	fn lu_leaf_scratch(&self, plan: &LuLeafPlan) -> ScratchReq {
 		lu_leaf_scratch::<T>(plan)
 	}
 

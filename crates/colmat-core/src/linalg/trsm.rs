@@ -7,11 +7,12 @@
 
 use crate::DefaultBackend;
 use colmat_base::mat::{AsMatMut, AsMatRef};
+use colmat_base::workspace::ScratchReq;
 use colmat_base::{Conj, Par, ParShape, Shape};
 use colmat_primitives::trsm as on;
 pub use colmat_primitives::trsm::Triangular;
 use colmat_traits::Conjugate;
-use dyn_stack::{MemStack, StackReq};
+use dyn_stack::MemStack;
 
 /// The scratch [`trsm_with_scratch`] needs for a solve with `triangular` of order `n` against
 /// `k` right-hand sides of strides `rhs_strides` on `par`:
@@ -22,7 +23,7 @@ pub fn trsm_scratch<T: DefaultBackend>(
 	k: usize,
 	rhs_strides: (isize, isize),
 	par: ParShape,
-) -> StackReq {
+) -> ScratchReq {
 	on::trsm_scratch(T::default_backend(), triangular, n, k, rhs_strides, par)
 }
 
@@ -174,13 +175,16 @@ mod tests {
 				assert_eq!(got, want);
 
 				let mut got = b.clone();
-				let mut buf = MemBuffer::new(trsm_scratch::<c64>(
-					triangular,
-					n,
-					k,
-					strides,
-					ParShape::Seq,
-				));
+				let mut buf = MemBuffer::new(
+					trsm_scratch::<c64>(
+						triangular,
+						n,
+						k,
+						strides,
+						ParShape::Seq,
+					)
+					.caller_backed(1),
+				);
 				trsm_with_scratch(
 					a.transpose(),
 					triangular,

@@ -173,7 +173,10 @@ fn check_matmul<T: colmat_core::DefaultBackend + Copy>(
 		// a `1 x n` destination is the transpose of an `n x 1` column, so it is contiguous
 		let mut c = Mat::from_fn(m, n, |i, j| v(i + j));
 		let mut ct = Mat::from_fn(n, m, |j, i| v(i + j));
-		let mut buf = MemBuffer::new(matmul_scratch::<T>(m, n, k, par.shape()));
+		let mut buf = MemBuffer::new(
+			matmul_scratch::<T>(m, n, k, par.shape())
+				.caller_backed(par.degree()),
+		);
 		for accum in [Accum::Replace, Accum::Add] {
 			let lhs = if lhs_row_major {
 				at.as_ref().transpose()
@@ -222,8 +225,10 @@ fn check_native_matmul(mut par: Par<'_>, first_call: bool) {
 		let a = Mat::from_fn(m, k, |i, j| (i + 3 * j) as f64);
 		let b = Mat::from_fn(k, n, |i, j| (2 * i + j) as f64);
 		let mut c = Mat::<f64>::zeros(m, n);
-		let mut buf =
-			MemBuffer::new(matmul_scratch::<f64>(m, n, k, par.shape()));
+		let mut buf = MemBuffer::new(
+			matmul_scratch::<f64>(m, n, k, par.shape())
+				.caller_backed(par.degree()),
+		);
 		let mut run = |par: Par<'_>| {
 			matmul_with_scratch(
 				c.as_mut(),
@@ -261,12 +266,10 @@ fn check_native_gemmt(mut par: Par<'_>) {
 		let a = Mat::from_fn(n, k, |i, j| (i + 3 * j) as f64);
 		let mut c = Mat::<f64>::zeros(n, n);
 		for triangle in [Triangle::Lower, Triangle::StrictUpper] {
-			let mut buf = MemBuffer::new(gemmt_scratch::<f64>(
-				n,
-				k,
-				triangle.is_strict(),
-				par.shape(),
-			));
+			let mut buf = MemBuffer::new(
+				gemmt_scratch::<f64>(n, k, triangle.is_strict(), par.shape())
+					.caller_backed(par.degree()),
+			);
 			let n_alloc = allocations(|| {
 				gemmt_with_scratch(
 					c.as_mut(),
@@ -309,13 +312,16 @@ fn check_native_trsm(mut par: Par<'_>) {
 		});
 		let mut b = Mat::from_fn(ld, k, |i, j| (i + 2 * j) as f64);
 		for triangular in [Triangular::Lower, Triangular::UnitUpper] {
-			let mut buf = MemBuffer::new(trsm_scratch::<f64>(
-				triangular,
-				n,
-				k,
-				(1, ld as isize),
-				par.shape(),
-			));
+			let mut buf = MemBuffer::new(
+				trsm_scratch::<f64>(
+					triangular,
+					n,
+					k,
+					(1, ld as isize),
+					par.shape(),
+				)
+				.caller_backed(par.degree()),
+			);
 			let n_alloc = allocations(|| {
 				trsm_with_scratch(
 					a.as_ref(),
@@ -432,7 +438,8 @@ fn check_native_potrf_leaf(mut par: Par<'_>) {
 					par.shape(),
 				);
 				let mut buf = MemBuffer::new(
-					Backend::<f64>::potrf_leaf_scratch(&NativeBackend, &plan),
+					Backend::<f64>::potrf_leaf_scratch(&NativeBackend, &plan)
+						.caller_backed(1),
 				);
 				let n_alloc = allocations(|| {
 					Backend::<f64>::potrf_leaf_run(
@@ -490,10 +497,10 @@ fn check_native_swap_rows(mut par: Par<'_>) {
 		);
 		let plan =
 			Backend::<f64>::swap_rows_plan(&NativeBackend, call, par.shape());
-		let mut buf = MemBuffer::new(Backend::<f64>::swap_rows_scratch(
-			&NativeBackend,
-			&plan,
-		));
+		let mut buf = MemBuffer::new(
+			Backend::<f64>::swap_rows_scratch(&NativeBackend, &plan)
+				.caller_backed(par.degree()),
+		);
 		let n_alloc = allocations(|| {
 			Backend::<f64>::swap_rows_run(
 				&NativeBackend,
@@ -549,10 +556,10 @@ fn check_native_lu_leaf(mut par: Par<'_>) {
 					call,
 					par.shape(),
 				);
-				let mut buf = MemBuffer::new(Backend::<$ty>::lu_leaf_scratch(
-					&NativeBackend,
-					&plan,
-				));
+				let mut buf = MemBuffer::new(
+					Backend::<$ty>::lu_leaf_scratch(&NativeBackend, &plan)
+						.caller_backed(1),
+				);
 				let n_alloc = allocations(|| {
 					Backend::<$ty>::lu_leaf_run(
 						&NativeBackend,
@@ -604,12 +611,15 @@ fn check_native_llt(mut par: Par<'_>) {
 			}
 		});
 		let mut l = m.clone();
-		let mut buf = MemBuffer::new(llt_in_place_scratch::<f64, _>(
-			&NativeBackend,
-			n,
-			l.col_stride(),
-			par.shape(),
-		));
+		let mut buf = MemBuffer::new(
+			llt_in_place_scratch::<f64, _>(
+				&NativeBackend,
+				n,
+				l.col_stride(),
+				par.shape(),
+			)
+			.caller_backed(par.degree()),
+		);
 		let n_alloc = allocations(|| {
 			llt_in_place(
 				&NativeBackend,
@@ -622,13 +632,16 @@ fn check_native_llt(mut par: Par<'_>) {
 		});
 		assert_eq!(n_alloc, 0, "native llt f64 {n} on {degree}");
 		let mut x = Mat::from_fn(n, 7, |i, j| (i + j) as f64);
-		let mut buf = MemBuffer::new(llt_solve_in_place_scratch::<f64, _>(
-			&NativeBackend,
-			n,
-			7,
-			(1, x.col_stride()),
-			par.shape(),
-		));
+		let mut buf = MemBuffer::new(
+			llt_solve_in_place_scratch::<f64, _>(
+				&NativeBackend,
+				n,
+				7,
+				(1, x.col_stride()),
+				par.shape(),
+			)
+			.caller_backed(par.degree()),
+		);
 		let n_alloc = allocations(|| {
 			llt_solve_in_place(
 				&NativeBackend,

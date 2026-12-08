@@ -7,11 +7,12 @@
 
 use crate::DefaultBackend;
 use colmat_base::mat::{AsMatMut, AsMatRef};
+use colmat_base::workspace::ScratchReq;
 use colmat_base::{Accum, Conj, Par, ParShape, Shape};
 use colmat_primitives::gemmt as on;
 pub use colmat_primitives::gemmt::Triangle;
 use colmat_traits::Conjugate;
-use dyn_stack::{MemStack, StackReq};
+use dyn_stack::MemStack;
 
 /// The scratch [`gemmt_with_scratch`] needs for a triangle of order `n` and depth `k` on `par`,
 /// with the diagonal or without it (`strict`): [`colmat_primitives::gemmt::gemmt_scratch`] on
@@ -21,7 +22,7 @@ pub fn gemmt_scratch<T: DefaultBackend>(
 	k: usize,
 	strict: bool,
 	par: ParShape,
-) -> StackReq {
+) -> ScratchReq {
 	on::gemmt_scratch(T::default_backend(), n, k, strict, par)
 }
 
@@ -204,12 +205,15 @@ mod tests {
 				assert_eq!(got, want);
 
 				let mut got = Mat::<c64>::zeros(n, n);
-				let mut buf = MemBuffer::new(gemmt_scratch::<c64>(
-					n,
-					k,
-					triangle.is_strict(),
-					ParShape::Seq,
-				));
+				let mut buf = MemBuffer::new(
+					gemmt_scratch::<c64>(
+						n,
+						k,
+						triangle.is_strict(),
+						ParShape::Seq,
+					)
+					.caller_backed(1),
+				);
 				gemmt_with_scratch(
 					&mut got,
 					triangle,

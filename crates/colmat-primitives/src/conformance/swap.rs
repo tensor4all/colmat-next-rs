@@ -4,7 +4,7 @@
 //! A swap computes nothing, so every check is exact: the result must equal, bit for bit, the
 //! reference that applies the transpositions one at a time, on every layout, entry and width.
 
-use super::{Rng, Scalar};
+use super::{Rng, Scalar, swap_rows_stack};
 use crate::backend::{Backend, SwapRowsCall};
 use crate::swap::swap_rows;
 use crate::{Mat, Par, ParShape};
@@ -107,7 +107,7 @@ fn apply<T: Scalar, B: Backend<T>>(
 	match entry {
 		Entry::Run => {
 			let plan = backend.swap_rows_plan(call, par.shape());
-			let mut buf = MemBuffer::new(backend.swap_rows_scratch(&plan));
+			let mut buf = MemBuffer::new(swap_rows_stack(backend, &plan));
 			backend.swap_rows_run(
 				&plan,
 				view,
@@ -254,7 +254,7 @@ pub fn swap_rows_plan_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
 				"{call:?} {par:?}: two estimates of one plan differ"
 			);
 			assert!(
-				backend.swap_rows_scratch(&p) == backend.swap_rows_scratch(&p),
+				swap_rows_stack(backend, &p) == swap_rows_stack(backend, &p),
 				"{call:?} {par:?}: two scratch queries of one plan differ"
 			);
 		}
@@ -293,7 +293,7 @@ pub fn swap_rows_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 			.submatrix(0, 0, rows, n)
 			.transpose()
 			.to_owned();
-		let req = backend.swap_rows_scratch(plan);
+		let req = swap_rows_stack(backend, plan);
 		let mut buf = MemBuffer::new(req);
 		let len = if empty { 0 } else { req.size_bytes() };
 		let r = catch_unwind(AssertUnwindSafe(|| {
@@ -365,7 +365,7 @@ pub fn swap_rows_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 		panicked && unchanged(&a),
 		"{name}: an offset past the last row"
 	);
-	if backend.swap_rows_scratch(&plan).size_bytes() != 0 {
+	if swap_rows_stack(backend, &plan).size_bytes() != 0 {
 		let (panicked, a) = attempt(&plan, m, &trans, true, false, Par::Seq);
 		assert!(
 			panicked && unchanged(&a),

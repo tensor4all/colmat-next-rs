@@ -68,12 +68,15 @@ pub fn factor<T: Scalar, B: Backend<T>>(
 	};
 	let run = |par: Par<'_>| {
 		let view = cm.as_mut().as_dyn_stride_mut();
-		let mut buf = MemBuffer::new(llt_in_place_scratch::<T, B>(
-			backend,
-			n,
-			view.col_stride(),
-			par.shape(),
-		));
+		let mut buf = MemBuffer::new(
+			llt_in_place_scratch::<T, B>(
+				backend,
+				n,
+				view.col_stride(),
+				par.shape(),
+			)
+			.caller_backed(par.degree()),
+		);
 		llt_in_place(
 			backend,
 			view,
@@ -342,14 +345,16 @@ pub fn solves<T: Scalar, B: Backend<T>>(backend: &B) {
 		for &width in widths {
 			let mut x = b.clone();
 			on_width(width, |par| {
-				let mut buf =
-					MemBuffer::new(llt_solve_in_place_scratch::<T, B>(
+				let mut buf = MemBuffer::new(
+					llt_solve_in_place_scratch::<T, B>(
 						backend,
 						n,
 						k,
 						(x.row_stride(), x.col_stride()),
 						par.shape(),
-					));
+					)
+					.caller_backed(par.degree()),
+				);
 				llt_solve_in_place(
 					backend,
 					l.as_ref().as_dyn_stride(),
@@ -400,8 +405,8 @@ pub fn scratch_is_a_function_of_its_inputs<T: Scalar, B: Backend<T>>(
 		);
 	}
 	assert!(
-		llt_in_place_scratch::<T, B>(backend, 0, 0, ParShape::Seq).size_bytes()
-			== 0
+		llt_in_place_scratch::<T, B>(backend, 0, 0, ParShape::Seq)
+			== colmat_base::workspace::ScratchReq::EMPTY
 	);
 }
 
@@ -412,12 +417,10 @@ pub fn rejects_a_row_major_matrix<T: Scalar, B: Backend<T>>(backend: &B) {
 	for n in [2usize, 40, 100] {
 		let values = hermitian::<T>(&mut rng, n);
 		let mut rm = values.transpose().to_owned();
-		let mut buf = MemBuffer::new(llt_in_place_scratch::<T, B>(
-			backend,
-			n,
-			n as isize,
-			ParShape::Seq,
-		));
+		let mut buf = MemBuffer::new(
+			llt_in_place_scratch::<T, B>(backend, n, n as isize, ParShape::Seq)
+				.caller_backed(1),
+		);
 		let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 			llt_in_place(
 				backend,

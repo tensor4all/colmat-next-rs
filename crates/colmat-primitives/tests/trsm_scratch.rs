@@ -4,6 +4,7 @@
 //! that can run at once (#72).
 #![cfg(feature = "threadteam")]
 
+use colmat_base::workspace::ScratchReq;
 use colmat_base::{Accum, Conj, MatMut, MatRef, Par, ParShape};
 use colmat_primitives::GenericBackend;
 use colmat_primitives::backend::{
@@ -36,8 +37,8 @@ impl Backend<f64> for TileStack {
 		<GenericBackend as Backend<f64>>::gemm_plan(&GenericBackend, call, par)
 	}
 
-	fn gemm_scratch(&self, plan: &TilePlan) -> StackReq {
-		StackReq::new::<u8>(PER_TILE * self.gemm_estimate(plan).width)
+	fn gemm_scratch(&self, _: &TilePlan, _: usize) -> ScratchReq {
+		ScratchReq::per_member(StackReq::new::<u8>(PER_TILE))
 	}
 
 	fn gemm_estimate(&self, plan: &TilePlan) -> Estimate {
@@ -66,7 +67,7 @@ impl Backend<f64> for TileStack {
 		<GenericBackend as Backend<f64>>::gemmt_plan(&GenericBackend, call, par)
 	}
 
-	fn gemmt_scratch(&self, _: &RecursivePlan) -> StackReq {
+	fn gemmt_scratch(&self, _: &RecursivePlan) -> ScratchReq {
 		unreachable!("only the solve is queried")
 	}
 
@@ -96,7 +97,7 @@ impl Backend<f64> for TileStack {
 		<GenericBackend as Backend<f64>>::trsm_plan(&GenericBackend, call, par)
 	}
 
-	fn trsm_scratch(&self, plan: &SolvePlan) -> StackReq {
+	fn trsm_scratch(&self, plan: &SolvePlan) -> ScratchReq {
 		solve_scratch::<f64, _>(self, plan)
 	}
 
@@ -126,7 +127,7 @@ impl Backend<f64> for TileStack {
 		)
 	}
 
-	fn potrf_leaf_scratch(&self, _: &LeafPlan) -> StackReq {
+	fn potrf_leaf_scratch(&self, _: &LeafPlan) -> ScratchReq {
 		unreachable!("only the solve is queried")
 	}
 
@@ -155,7 +156,7 @@ impl Backend<f64> for TileStack {
 		)
 	}
 
-	fn swap_rows_scratch(&self, _: &SwapPlan) -> StackReq {
+	fn swap_rows_scratch(&self, _: &SwapPlan) -> ScratchReq {
 		unreachable!("only the solve is queried")
 	}
 
@@ -184,7 +185,7 @@ impl Backend<f64> for TileStack {
 		)
 	}
 
-	fn lu_leaf_scratch(&self, _: &LuLeafPlan) -> StackReq {
+	fn lu_leaf_scratch(&self, _: &LuLeafPlan) -> ScratchReq {
 		unreachable!("only the solve is queried")
 	}
 
@@ -206,15 +207,12 @@ impl Backend<f64> for TileStack {
 	}
 }
 
-/// On a team of `w`, at most `w` products run at once. The plan cuts the stack ahead of the run,
-/// so where a split hands its parts unequal widths (an odd halving, or an even fork of `w` over
-/// `parts` that does not divide it), every part reserves for the widest one: at most
-/// `parts·ceil(w / parts)` tiles per level. Over nested splits that stays within `2·(w - 1)` for
-/// `w >= 2` (`R(w) = max over parts of parts·R(ceil(w / parts))`, `R(1) = 1`); it is reached on
-/// x86-64 hosts, whose cost model splits `130 x 300` on 6 into five jobs of widths 2, 1, 1, 1, 1
-/// (10 tiles). The check takes `2·w`. Before #72 the flat split reserved, in each job and at
-/// every level of a nested split, a part for every width up to `w`: 32 tiles for `64 x 2000` on
-/// a team of 2.
+/// On a team of `w`, at most `w` products run at once, and each participant runs its tiles in its
+/// own `per_member` slot (#79): the caller-backed stack of the solve holds `w` tiles, plus the
+/// staging buffers and the parts' `shared` regions, which are small beside a tile. Before #72
+/// the flat split reserved, in each job and at every level of a nested split, a part for every
+/// width up to `w` (32 tiles for `64 x 2000` on a team of 2); from #72 to #79, at most `2·w`
+/// tiles, every part of an uneven split reserving for the widest one.
 #[test]
 fn the_flat_split_reserves_tiles_for_its_members_only() {
 	for (n, k) in [
@@ -230,19 +228,25 @@ fn the_flat_split_reserves_tiles_for_its_members_only() {
 			} else {
 				ParShape::team(w)
 			};
-			let bytes = trsm_scratch::<f64, _>(
+			let req = trsm_scratch::<f64, _>(
 				&TileStack,
 				Triangular::Lower,
 				n,
 				k,
 				(1, n as isize),
 				par,
-			)
-			.unaligned_bytes_required();
+			);
+			let bytes = req.caller_backed(w).size_bytes();
 			let tiles = bytes.div_ceil(PER_TILE);
 			assert!(
-				tiles <= 2 * w,
+				tiles <= w + 1,
 				"{n}x{k} on {w}: {tiles} tiles of product scratch reserved"
+			);
+			// the tiles are `per_member`, the rest small
+			assert!(
+				req.shared.size_bytes() < PER_TILE,
+				"{n}x{k} on {w}: {:?}",
+				req
 			);
 		}
 	}

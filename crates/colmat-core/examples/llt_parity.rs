@@ -35,12 +35,15 @@ where
 	NativeBackend: colmat_core::Backend<T>,
 {
 	let n = a.nrows();
-	let mut mem = MemBuffer::new(llt_in_place_scratch::<T, _>(
-		&NativeBackend,
-		n,
-		a.col_stride(),
-		par.shape(),
-	));
+	let mut mem = MemBuffer::new(
+		llt_in_place_scratch::<T, _>(
+			&NativeBackend,
+			n,
+			a.col_stride(),
+			par.shape(),
+		)
+		.caller_backed(par.degree()),
+	);
 	llt_in_place(
 		&NativeBackend,
 		a.as_mut().as_dyn_stride_mut(),
