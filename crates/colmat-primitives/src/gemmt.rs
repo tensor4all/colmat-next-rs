@@ -21,9 +21,10 @@
 //! the matrix product, and its triangle added to `dst`.
 //!
 //! The shape of the recursion, where it runs side by side and the width of each part depend on
-//! the call and the `ParShape` only, so the plan's scratch is known before the run: it is the
-//! scratch of every matrix product the recursion runs, with the products that run side by side
-//! each taking its own part of the stack. On a team of width `w` the first half of a join runs
+//! the call and the `ParShape` only, so the plan's scratch is known before the run: it is a bound
+//! on the scratch of every matrix product the recursion runs, with the products that run side by
+//! side each taking its own part of the stack, computed without walking the recursion
+//! ([`recursive_scratch`], #83). On a team of width `w` the first half of a join runs
 //! on `w - w/2` participants and the second on `w/2`, as `join_raw` splits.
 //!
 //! # Provenance
@@ -46,10 +47,12 @@
 
 use crate::backend::{Backend, Estimate, GemmtCall};
 use crate::mat::{AsMatMut, AsMatRef, MatMut, MatRef};
-use crate::matmul::{matmul_needs, matmul_with_conj, matmul_with_scratch};
+use crate::matmul::{
+	matmul_needs, matmul_scratch_bound, matmul_with_conj, matmul_with_scratch,
+};
 use crate::zip::Diag;
 use crate::{Accum, Conj, Par, ParShape, Shape};
-use colmat_base::workspace::{ScratchReq, take_region};
+use colmat_base::workspace::{ScratchReq, region_bytes, take_region};
 use colmat_base::{unzip, zip};
 use colmat_traits::math_utils::zero;
 use colmat_traits::{ComplexField, Conjugate};
@@ -87,7 +90,8 @@ impl Triangle {
 const BASE: usize = 16;
 
 /// The plan of the recursion ([`run_recursive`]): the call and the parallelism it was made for,
-/// the serial time of the triangle, and the width it runs at (the `ParShape`'s degree when the
+/// the serial nanoseconds per multiply-add (the serial time of the triangle is computed when
+/// asked for), and the width it runs at (the `ParShape`'s degree when the
 /// first join pays, 1 otherwise).
 ///
 /// [`GenericBackend`](crate::GenericBackend)'s plan of the triangular-output product, and what
@@ -96,7 +100,9 @@ const BASE: usize = 16;
 pub struct RecursivePlan {
 	call: GemmtCall,
 	par: ParShape,
-	serial: core::time::Duration,
+	/// serial nanoseconds per multiply-add, as bits (the plan stays `Eq`): the serial time is
+	/// computed when asked for (#83)
+	ns_per_mac: u64,
 	width: usize,
 }
 
@@ -108,10 +114,6 @@ impl RecursivePlan {
 		par: ParShape,
 		ns_per_mac: f64,
 	) -> Self {
-		let serial = colmat_base::utils::cost::serial_time(
-			triangle_macs(call.n, call.k),
-			ns_per_mac,
-		);
 		let width = if join_pays::<T>(par, call.n, call.k) {
 			par.degree()
 		} else {
@@ -120,7 +122,7 @@ impl RecursivePlan {
 		Self {
 			call,
 			par,
-			serial,
+			ns_per_mac: ns_per_mac.to_bits(),
 			width,
 		}
 	}
@@ -140,7 +142,11 @@ impl RecursivePlan {
 	/// The serial time and the width.
 	#[inline]
 	pub fn estimate(&self) -> Estimate {
-		Estimate::new(self.serial, self.width)
+		let serial = colmat_base::utils::cost::serial_time(
+			triangle_macs(self.call.n, self.call.k),
+			f64::from_bits(self.ns_per_mac),
+		);
+		Estimate::new(serial, self.width)
 	}
 
 	/// Panics, before anything is written, when the views are not of the plan's call or `par`
@@ -275,7 +281,91 @@ fn join_with_stack(
 /// The scratch of [`run_recursive`] under `plan`, on `backend`, in three classes: the parts of
 /// the joins as `shared`, the products' own classes as they are (#79). The run takes it at the
 /// plan's width.
+///
+/// An upper bound, monotone in the call's `n` and `k`, computed without walking the recursion
+/// (#83): every product of the recursion is at most `n x n x k`, so one bound on all of them
+/// ([`matmul_scratch_bound`]) stands for each. On one thread that is the whole scratch. On a
+/// team, the joins are laid out as the run lays them out, by the team's width alone and as if
+/// every join paid (O(log width) steps): so the bound does not depend on the cost model, and
+/// does not grow as the team narrows.
 pub fn recursive_scratch<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &RecursivePlan,
+) -> ScratchReq {
+	let GemmtCall { n, k, .. } = plan.call;
+	if n == 0 || k == 0 {
+		return ScratchReq::EMPTY;
+	}
+	// the products on the team and, below a join or where none pays, on one thread
+	let mut product = matmul_scratch_bound(backend, n, n, k, plan.par);
+	if plan.par.degree() >= 2 {
+		product =
+			product.or(matmul_scratch_bound(backend, n, n, k, ParShape::Seq));
+	}
+	if n <= BASE {
+		return product;
+	}
+	triangle_bound(product, plan.par.degree())
+}
+
+/// [`triangle_scratch`] of a triangle on a team of `degree` participants, every product taken
+/// at `product` and every join assumed to pay: the first half's product side by side with the
+/// second half's join of two triangles ([`join_scratch`]), caller-backed on `degree`
+/// ([`side_by_side`]).
+fn triangle_bound(product: ScratchReq, degree: usize) -> ScratchReq {
+	if degree < 2 {
+		return product;
+	}
+	// the second half, on `degree / 2` participants, joins two triangles
+	let b = degree / 2;
+	let inner = if b < 2 {
+		product
+	} else {
+		let (qa, qb) = (b - b / 2, b / 2);
+		let ta = triangle_bound(product, qa);
+		let tb = if qb == qa {
+			ta
+		} else {
+			triangle_bound(product, qb)
+		};
+		side_by_side(ta, tb)
+	};
+	product.or(side_by_side(product, inner))
+}
+
+/// Two requests side by side on the two halves of a join, as one request caller-backed on all
+/// of its participants: `first`'s `shared` and `per_domain` bytes in front of `second`'s, and a
+/// slot per participant as large as either's. At the join's width this is the bytes the join
+/// lays out (`first` on its half, `second` on the other), with the products' slots kept in
+/// `per_member`, so a backend's large per-tile scratch is not counted once more for the front
+/// (#72).
+fn side_by_side(first: ScratchReq, second: ScratchReq) -> ScratchReq {
+	let front = region_bytes(first.shared)
+		.saturating_add(region_bytes(first.per_domain));
+	let bytes = |b: usize| {
+		if b == 0 {
+			ScratchReq::EMPTY
+		} else {
+			ScratchReq::shared(StackReq::new::<u8>(b))
+		}
+	};
+	bytes(front)
+		.and(ScratchReq::new(
+			second.shared,
+			second.per_domain,
+			StackReq::EMPTY,
+		))
+		.and(
+			ScratchReq::per_member(first.per_member)
+				.or(ScratchReq::per_member(second.per_member)),
+		)
+}
+
+/// The exact scratch of [`run_recursive`] under `plan`, by a walk of the whole recursion: what
+/// [`recursive_scratch`] was before #83, kept as the reference its bound is tested against.
+/// Not part of the interface: the tests of this and the dependent crates compare with it.
+#[doc(hidden)]
+pub fn recursive_scratch_walk<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &RecursivePlan,
 ) -> ScratchReq {

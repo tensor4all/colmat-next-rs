@@ -14,7 +14,8 @@ colmat-base = { path = "../colmat-base", default-features = false }
 colmat-primitives = { path = "../colmat-primitives", default-features = false }
 colmat-kernels = { path = "../colmat-kernels", default-features = false }
 dyn-stack.workspace = true
-# The team of `tests/no_alloc.rs`; the parallel route itself is in `colmat-base`.
+# The team of `tests/no_alloc.rs` and the dispatch costs of `tests/scratch_bound.rs`; the
+# parallel route itself is in `colmat-base`.
 threadteam = { workspace = true, optional = true }
 
 [dev-dependencies]

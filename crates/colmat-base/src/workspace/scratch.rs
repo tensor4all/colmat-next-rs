@@ -203,6 +203,16 @@ impl ScratchReq {
 			and1(self.per_member, other.per_member),
 		)
 	}
+
+	/// Whether a stack laid out for `self` holds `other`, class by class: each class of `self`
+	/// is a region at least as large as the same class of `other` ([`region_bytes`]). A
+	/// driver's bound holds the request of each plan it runs (#83).
+	#[inline]
+	pub const fn holds(&self, other: &Self) -> bool {
+		region_bytes(self.shared) >= region_bytes(other.shared)
+			&& region_bytes(self.per_domain) >= region_bytes(other.per_domain)
+			&& region_bytes(self.per_member) >= region_bytes(other.per_member)
+	}
 }
 
 /// Whether `req` takes no memory (and did not overflow).

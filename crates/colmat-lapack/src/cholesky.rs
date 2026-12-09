@@ -155,12 +155,114 @@ fn level_block(n: usize, block: usize) -> usize {
 	Ord::min(n.next_power_of_two() / 2, block)
 }
 
+/// The plan of [`llt_in_place`]: the order and column stride of `a`, the parallelism, the
+/// blocking, and the scratch the factorization takes. `Copy`, and cheap to make: the scratch is
+/// a bound computed from a few plans at the largest shapes the recursion runs, not a walk of the
+/// recursion (#83).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LltPlan {
+	n: usize,
+	col_stride: isize,
+	par: ParShape,
+	blocking: LltBlocking,
+	scratch: ScratchReq,
+}
+
+impl LltPlan {
+	/// The plan of [`llt_in_place`] for an `n x n` column-major `a` of column stride
+	/// `col_stride` on a `Par` of shape `par`, on `backend`.
+	///
+	/// Its scratch holds the request of every plan the recursion runs: the leaves are at most
+	/// `min(n, leaf)` wide, the panel solves at most `level_block(n)` of order with at most `n`
+	/// right-hand sides (strides swapped), the trailing updates at most `n` of order and
+	/// `level_block(n)` deep, all on `par`. The backend's scratch is monotone in each
+	/// ([`Backend::trsm_scratch`]), so the plans at those shapes stand for all.
+	pub fn new<T: ComplexField, B: Backend<T>>(
+		backend: &B,
+		n: usize,
+		col_stride: isize,
+		par: ParShape,
+	) -> Self {
+		let blocking = LltBlocking::of::<T>();
+		let leaf = Ord::min(n, blocking.leaf);
+		let mut scratch = if leaf == 0 {
+			ScratchReq::EMPTY
+		} else {
+			backend.potrf_leaf_scratch(&backend.potrf_leaf_plan(
+				PotrfLeafCall::new(leaf, 1, col_stride),
+				ParShape::Seq,
+			))
+		};
+		if n > blocking.leaf {
+			let block = level_block(n, blocking.block);
+			scratch = scratch
+				.or(backend.trsm_scratch(&backend.trsm_plan(
+					TrsmCall::new(block, n, false, col_stride, 1),
+					par,
+				)))
+				.or(backend.gemmt_scratch(
+					&backend.gemmt_plan(GemmtCall::new(n, block, false), par),
+				));
+		}
+		Self {
+			n,
+			col_stride,
+			par,
+			blocking,
+			scratch,
+		}
+	}
+
+	/// The scratch of the factorization, in three classes: [`llt_in_place`] takes it
+	/// caller-backed on the degree of the plan's `par`.
+	#[inline]
+	pub fn scratch(&self) -> ScratchReq {
+		self.scratch
+	}
+
+	/// The order the plan is for.
+	#[inline]
+	pub fn n(&self) -> usize {
+		self.n
+	}
+
+	/// The column stride the plan is for.
+	#[inline]
+	pub fn col_stride(&self) -> isize {
+		self.col_stride
+	}
+
+	/// The parallelism the plan is for.
+	#[inline]
+	pub fn par(&self) -> ParShape {
+		self.par
+	}
+
+	/// The blocking of the recursion.
+	#[inline]
+	pub fn blocking(&self) -> LltBlocking {
+		self.blocking
+	}
+}
+
 /// The scratch of [`llt_in_place`] for an `n x n` column-major `a` of column stride `col_stride`
-/// on a `Par` of shape `par`, on `backend`, in three classes ([`ScratchReq`], #79): the largest
-/// of its steps' (the leaves, the panel solves and the trailing updates run one after the
-/// other). The stack of [`llt_in_place`] holds it caller-backed on the degree of `par`
-/// ([`ScratchReq::caller_backed`]).
+/// on a `Par` of shape `par`, on `backend`, in three classes ([`ScratchReq`], #79):
+/// [`LltPlan::scratch`]. The stack of [`llt_in_place`] holds it caller-backed on the degree of
+/// `par` ([`ScratchReq::caller_backed`]).
 pub fn llt_in_place_scratch<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	n: usize,
+	col_stride: isize,
+	par: ParShape,
+) -> ScratchReq {
+	LltPlan::new::<T, B>(backend, n, col_stride, par).scratch()
+}
+
+/// The scratch of [`llt_in_place`] by a walk of the whole recursion, every step's plan built:
+/// what [`llt_in_place_scratch`] was before #83, the reference its bound is tested against.
+/// Not part of the interface.
+#[doc(hidden)]
+pub fn llt_in_place_scratch_walk<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	n: usize,
 	col_stride: isize,
@@ -234,8 +336,9 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 ) -> Result<LltInfo, LltError> {
 	let n = a.nrows();
 	equator::assert!(all(a.ncols() == n, a.row_stride() == 1));
-	let blocking = LltBlocking::of::<T>();
-	let req = llt_in_place_scratch(backend, n, a.col_stride(), par.shape());
+	let plan = LltPlan::new::<T, B>(backend, n, a.col_stride(), par.shape());
+	let blocking = plan.blocking;
+	let req = plan.scratch;
 	let width = par.degree().max(1);
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
@@ -244,7 +347,7 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 		backend,
 		a,
 		blocking.block,
-		blocking.leaf,
+		&plan,
 		&regularization,
 		par,
 		stack,
@@ -259,20 +362,28 @@ fn node<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	a: MatMut<'_, T, usize, usize>,
 	block: usize,
-	leaf: usize,
+	plan: &LltPlan,
 	regularization: &Regularization<T::Real>,
 	mut par: Par<'_>,
 	stack: &mut MemStack,
 ) -> Result<usize, usize> {
+	let (leaf, bound) = (plan.blocking.leaf, plan.scratch);
 	let n = a.nrows();
 	if n == 0 {
 		return Ok(0);
 	}
 	if n <= leaf {
 		let call = PotrfLeafCall::new(n, a.row_stride(), a.col_stride());
-		let plan = backend.potrf_leaf_plan(call, ParShape::Seq);
+		let leaf_plan = backend.potrf_leaf_plan(call, ParShape::Seq);
+		debug_assert!(bound.holds(&backend.potrf_leaf_scratch(&leaf_plan)));
 		return backend
-			.potrf_leaf_run(&plan, a, regularization.clone(), Par::Seq, stack)
+			.potrf_leaf_run(
+				&leaf_plan,
+				a,
+				regularization.clone(),
+				Par::Seq,
+				stack,
+			)
 			.map(|info| info.regularized)
 			.map_err(|NonPositivePivot { index, .. }| index);
 	}
@@ -288,7 +399,7 @@ fn node<T: ComplexField, B: Backend<T>>(
 			backend,
 			a00.rb_mut(),
 			b,
-			leaf,
+			plan,
 			regularization,
 			par.reborrow(),
 			stack,
@@ -307,9 +418,10 @@ fn node<T: ComplexField, B: Backend<T>>(
 				rhs.row_stride(),
 				rhs.col_stride(),
 			);
-			let plan = backend.trsm_plan(call, par.shape());
+			let solve = backend.trsm_plan(call, par.shape());
+			debug_assert!(bound.holds(&backend.trsm_scratch(&solve)));
 			backend.trsm_run(
-				&plan,
+				&solve,
 				a00.rb(),
 				Conj::Yes,
 				rhs,
@@ -317,10 +429,11 @@ fn node<T: ComplexField, B: Backend<T>>(
 				stack,
 			);
 			// the trailing update: `A11 ← A11 - A10·A10ᴴ` on its lower triangle
-			let plan =
+			let update =
 				backend.gemmt_plan(GemmtCall::new(rest, b, false), par.shape());
+			debug_assert!(bound.holds(&backend.gemmt_scratch(&update)));
 			backend.gemmt_run(
-				&plan,
+				&update,
 				a11.rb_mut(),
 				Accum::Add,
 				a10.rb(),

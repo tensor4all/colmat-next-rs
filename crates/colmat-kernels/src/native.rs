@@ -12,9 +12,7 @@ use colmat_primitives::potrf::{
 	LeafInfo, LeafPlan, NonPositivePivot, Regularization, leaf_scratch,
 	run_leaf,
 };
-use colmat_primitives::split::{
-	TilePlan, split_product, split_product_scratch,
-};
+use colmat_primitives::split::{TilePlan, split_product};
 use colmat_primitives::swap::{SwapPlan, run_swap};
 use colmat_primitives::trsm::{SolvePlan, run_solve, solve_scratch};
 use colmat_primitives::{
@@ -52,13 +50,13 @@ use dyn_stack::{MemStack, StackReq};
 /// Both packed kernels have two entries (#34), and each run method of [`Backend`] takes one:
 ///
 /// - [`Backend::gemm_run`] calls their `gemm_with_stack` entries, with the packing memory taken from
-///   the caller's stack: one part per tile of the plan's team split, each as large as the
-///   largest request among the grid's tile shapes ([`split_product_scratch`]). The largest tile
-///   alone is not enough, since `t4a-gemm`'s request is not monotone in the shape for `f32` (at
-///   `k = 4096`, `4 x 156` asks 5.50 MiB and `4 x 176` asks 5.25 MiB).
-///   [`Backend::gemm_scratch`] covers the plan's width only (#59). On x86-64,
-///   `t4a-private-gemm-x86` asks for its L3-sized buffers whatever the shape, about twice the
-///   L3 size per tile (`gemm_stack_bytes`).
+///   the caller's stack: one slot per participant that runs a tile of the plan's team split,
+///   each [`Backend::gemm_scratch`]'s bound on the whole product, which holds the request of
+///   every tile (#83). The exact request is not monotone in the shape (`t4a-gemm`, `f32` at
+///   `k = 4096`: `4 x 156` asks 5.50 MiB and `4 x 176` asks 5.25 MiB), so the bound is
+///   `t4a-gemm`'s `gemm_scratch_bound`. On x86-64, `t4a-private-gemm-x86` asks for its
+///   L3-sized buffers whatever the shape, about twice the L3 size per tile
+///   (`gemm_stack_bytes`).
 /// - [`Backend::gemm_run_alloc`] calls their allocating entries, which keep the packing memory in
 ///   thread-locals: `t4a-gemm` allocates an L2-sized buffer on a thread's first call and a pack
 ///   buffer for every product above that size; `t4a-private-gemm-x86` allocates L3-sized
@@ -102,6 +100,8 @@ pub enum GemmPath {
 pub struct GemmPlan {
 	path: GemmPath,
 	tiles: TilePlan,
+	/// [`Backend::gemm_scratch`]: computed with the plan, in O(1) (#83).
+	scratch: ScratchReq,
 }
 
 impl GemmPlan {
@@ -197,6 +197,12 @@ impl GemmtPlan {
 		self.estimate().width
 	}
 
+	/// The recursion's plan, when the plan runs the recursion of `colmat-primitives`.
+	#[inline]
+	pub fn recursive(&self) -> Option<RecursivePlan> {
+		(self.path == GemmtPath::Recursive).then_some(self.recursive)
+	}
+
 	/// For the x86-64 kernel, the column ranges of equal area the triangle is cut into, one
 	/// per participant; 1 on one thread and on the recursion.
 	#[inline]
@@ -274,10 +280,12 @@ macro_rules! native {
 				native_plan::<$ty>(call, par)
 			}
 
-			/// The packing memory of one packed call per tile of the plan's team split; empty
-			/// for the `nano-gemm` range and under Miri.
+			/// The packing memory of one packed call on the whole product, per participant: a
+			/// bound monotone in the shape, computed with the plan; empty for the `nano-gemm`
+			/// range and under Miri.
+			#[inline]
 			fn gemm_scratch(&self, plan: &GemmPlan, _: usize) -> ScratchReq {
-				native_scratch::<$ty>(plan)
+				plan.scratch
 			}
 
 			#[inline]
@@ -589,6 +597,7 @@ fn native_plan<T: Native>(call: GemmCall, par: ParShape) -> GemmPlan {
 		return GemmPlan {
 			path: GemmPath::Generic,
 			tiles: TilePlan::split(call, par, generic_ns_per_mac::<T>()),
+			scratch: ScratchReq::EMPTY,
 		};
 	}
 	let macs = call.m.saturating_mul(call.n).saturating_mul(call.k);
@@ -596,6 +605,7 @@ fn native_plan<T: Native>(call: GemmCall, par: ParShape) -> GemmPlan {
 		return GemmPlan {
 			path: GemmPath::NanoGemm,
 			tiles: TilePlan::single(call, par, ns),
+			scratch: ScratchReq::EMPTY,
 		};
 	}
 	// The host probe (#55) runs once per process. Its SME and cache probes call `sysctl` on
@@ -603,9 +613,11 @@ fn native_plan<T: Native>(call: GemmCall, par: ParShape) -> GemmPlan {
 	// the product that follows allocates nothing even when it is the first of the process.
 	// `t4a-gemm` reads the same cached answers. After the first call this is one atomic load.
 	let _ = colmat_base::host::info();
+	let path = packed_path();
 	GemmPlan {
-		path: packed_path(),
+		path,
 		tiles: TilePlan::split(call, par, ns),
+		scratch: native_scratch::<T>(path, call),
 	}
 }
 
@@ -615,20 +627,29 @@ fn native_ns_per_mac<T: Native>() -> f64 {
 	colmat_base::utils::cost::rate::gemm_mac().of::<T>()
 }
 
-/// [`Backend::gemm_scratch`] of a native type.
-fn native_scratch<T: Native>(plan: &GemmPlan) -> ScratchReq {
-	let k = plan.call().k;
-	match plan.path {
+/// [`Backend::gemm_scratch`] of a native type on the packed path `path`: the packing memory of
+/// one packed call, as `per_member`, for the whole `m x n x k` call. A participant runs its tiles
+/// one after the other in its slot and every tile is at most `m x n`, so this holds the largest
+/// tile's request
+/// ([`split_product_scratch`](colmat_primitives::split::split_product_scratch)) whatever the team split.
+///
+/// It is an upper bound, monotone in `m`, `n` and `k` and independent of the team
+/// ([`Backend::gemm_scratch`]): `t4a-gemm`'s [`gemm_scratch_bound`](gemm::gemm_scratch_bound), or
+/// `t4a-private-gemm-x86`'s request, which does not depend on the shape of a non-empty product.
+fn native_scratch<T: Native>(path: GemmPath, call: GemmCall) -> ScratchReq {
+	let GemmCall { m, n, k, .. } = call;
+	match path {
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
-		GemmPath::X86Avx2 | GemmPath::X86Avx512 => {
-			let instr = x86_instr(plan.path).unwrap();
-			split_product_scratch(&plan.tiles, |r, c| {
-				x86_req(T::DTYPE, instr, r, c, k)
-			})
-		},
-		GemmPath::T4aGemm => split_product_scratch(&plan.tiles, |r, c| {
-			gemm::gemm_scratch::<T>(r, c, k, gemm::Parallelism::None)
-		}),
+		GemmPath::X86Avx2 | GemmPath::X86Avx512 => ScratchReq::per_member(x86_req(
+			T::DTYPE,
+			x86_instr(path).unwrap(),
+			m,
+			n,
+			k,
+		)),
+		GemmPath::T4aGemm => ScratchReq::per_member(
+			gemm::gemm_scratch_bound::<T>(m, n, k, gemm::Parallelism::None),
+		),
 		_ => ScratchReq::EMPTY,
 	}
 }
@@ -655,7 +676,6 @@ fn native_run<T: Native>(
 		colmat_primitives::trace::Primitive::Gemm,
 		plan,
 	);
-	let k = plan.call().k;
 	let alpha_ref = alpha;
 	let alpha = *alpha;
 	// the allocating entries split an empty stack: no tile takes a part of it
@@ -683,9 +703,10 @@ fn native_run<T: Native>(
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
 		GemmPath::X86Avx2 | GemmPath::X86Avx512 => {
 			let instr = x86_instr(plan.path).unwrap();
-			let tile_req = |r, c| {
+			// every tile's slot is the plan's bound, which holds the tile's own request
+			let tile_req = |_, _| {
 				if from_stack {
-					x86_req(T::DTYPE, instr, r, c, k)
+					plan.scratch.per_member
 				} else {
 					StackReq::EMPTY
 				}
@@ -715,9 +736,11 @@ fn native_run<T: Native>(
 			)
 		},
 		GemmPath::T4aGemm => {
-			let tile_req = |r, c| {
+			// every tile's slot is the plan's bound, which holds the tile's own request: a
+			// stack sized by `gemm_scratch` is the one the run splits (#83)
+			let tile_req = |_, _| {
 				if from_stack {
-					gemm::gemm_scratch::<T>(r, c, k, gemm::Parallelism::None)
+					plan.scratch.per_member
 				} else {
 					StackReq::EMPTY
 				}

@@ -89,7 +89,8 @@ use dyn_stack::{MemStack, StackReq};
 use reborrow::*;
 
 /// The plan of the leaf ([`run_lu_leaf`]): the call and the parallelism it was made for,
-/// whether it stages, and its serial time.
+/// whether it stages, and the serial nanoseconds per multiply-add (its serial time is computed
+/// when asked for, #83).
 ///
 /// [`GenericBackend`](crate::GenericBackend)'s plan of the leaf, and what another backend embeds
 /// in its own when it runs these kernels.
@@ -98,7 +99,9 @@ pub struct LuLeafPlan {
 	call: LuLeafCall,
 	par: ParShape,
 	stage: bool,
-	serial: core::time::Duration,
+	/// serial nanoseconds per multiply-add, as bits (the plan stays `Eq`): the serial time is
+	/// computed when asked for (#83)
+	ns_per_mac: u64,
 }
 
 impl LuLeafPlan {
@@ -119,15 +122,13 @@ impl LuLeafPlan {
 			..
 		} = call;
 		let w = end.saturating_sub(start);
-		let serial =
-			colmat_base::utils::cost::serial_time(leaf_macs(m, w), ns_per_mac);
 		Self {
 			call,
 			par,
 			stage: stage
 				&& w > 0 && m > 0
 				&& is_row_major(row_stride, col_stride),
-			serial,
+			ns_per_mac: ns_per_mac.to_bits(),
 		}
 	}
 
@@ -152,7 +153,14 @@ impl LuLeafPlan {
 	/// The serial time, at width 1.
 	#[inline]
 	pub fn estimate(&self) -> Estimate {
-		Estimate::new(self.serial, 1)
+		let serial = colmat_base::utils::cost::serial_time(
+			leaf_macs(
+				self.call.m,
+				self.call.end.saturating_sub(self.call.start),
+			),
+			f64::from_bits(self.ns_per_mac),
+		);
+		Estimate::new(serial, 1)
 	}
 
 	/// Panics, before anything is written, when `a` is not of the plan's call (its shape and its

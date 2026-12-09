@@ -334,6 +334,12 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	/// (`docs/design/numa-workspace-v1.md` §5); until then `per_domain` is empty and the
 	/// argument has no effect. On the caller-backed route the participants are one domain, so a
 	/// driver passes the plan's width (#79).
+	///
+	/// **Monotone** (#83): each class is non-decreasing in `m`, `n` and `k`, and does not grow
+	/// when `par` narrows (a team of fewer participants with the same dispatch costs, or
+	/// `ParShape::Seq`). A driver sizes the stack of many products by one query at their
+	/// largest shape ([`matmul_scratch_bound`](crate::matmul::matmul_scratch_bound)); the
+	/// conformance suite checks it. An upper bound on what the run takes is enough.
 	fn gemm_scratch(
 		&self,
 		plan: &Self::GemmPlan,
@@ -414,6 +420,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	fn gemmt_plan(&self, call: GemmtCall, par: ParShape) -> Self::GemmtPlan;
 
 	/// The scratch [`Backend::gemmt_run`] needs for `plan`, in three classes ([`ScratchReq`]).
+	///
+	/// Monotone in `n` and `k` for a given `strict`, and not growing as `par` narrows, as
+	/// [`Backend::gemm_scratch`] (#83).
 	fn gemmt_scratch(&self, plan: &Self::GemmtPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
@@ -492,6 +501,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> Self::TrsmPlan;
 
 	/// The scratch [`Backend::trsm_run`] needs for `plan`, in three classes ([`ScratchReq`]).
+	///
+	/// Monotone in `n` and `k` for given strides, and not growing as `par` narrows, as
+	/// [`Backend::gemm_scratch`] (#83).
 	fn trsm_scratch(&self, plan: &Self::TrsmPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
@@ -559,6 +571,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	) -> Self::PotrfLeafPlan;
 
 	/// The scratch [`Backend::potrf_leaf_run`] needs for `plan`, in three classes ([`ScratchReq`]).
+	///
+	/// Monotone in `n` for a column-major leaf (row stride 1), the one the Cholesky driver
+	/// runs, which sizes its leaves by the widest (#83).
 	fn potrf_leaf_scratch(&self, plan: &Self::PotrfLeafPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
@@ -627,6 +642,10 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 
 	/// The scratch [`Backend::swap_rows_run`] needs for `plan`: empty for the backends of this
 	/// repository.
+	///
+	/// Monotone in the rows, columns and swaps for given strides, and not growing as `par`
+	/// narrows, as [`Backend::gemm_scratch`]: the LU driver sizes its swaps by the largest
+	/// (#83).
 	fn swap_rows_scratch(&self, plan: &Self::SwapRowsPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.
@@ -690,6 +709,9 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 	-> Self::LuLeafPlan;
 
 	/// The scratch [`Backend::lu_leaf_run`] needs for `plan`, in three classes ([`ScratchReq`]).
+	///
+	/// Monotone in `m` and the number of columns for a column-major panel, the one the LU
+	/// driver runs, which sizes its leaves by the largest (#83).
 	fn lu_leaf_scratch(&self, plan: &Self::LuLeafPlan) -> ScratchReq;
 
 	/// The serial time and the width of `plan`, for a driver's decisions.

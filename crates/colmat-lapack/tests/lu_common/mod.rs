@@ -516,3 +516,50 @@ pub fn rejects_its_wrong_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 pub fn leaf<T: Scalar>() -> usize {
 	leaf_width::<T>()
 }
+
+/// `Seq` and teams of a few widths, with the host's dispatch costs.
+fn bound_pars() -> Vec<ParShape> {
+	#[allow(unused_mut)]
+	let mut out = vec![ParShape::Seq];
+	#[cfg(feature = "threadteam")]
+	for w in [2, 3, 4, 8] {
+		out.push(ParShape::team(w));
+	}
+	out
+}
+
+/// The plan's scratch, a bound computed without walking the recursion (#83), holds the
+/// scratch a walk of the whole recursion finds, class by class, over square, tall and wide
+/// shapes that cross the leaf width, the look-ahead panel and the chunk sizes, with and
+/// without the look-ahead.
+pub fn scratch_bound_holds_the_walk<T: Scalar, B: Backend<T>>(backend: &B) {
+	use colmat_lapack::lu::{LuPlan, lu_in_place_scratch_walk};
+	let sizes = [0usize, 1, 7, 8, 9, 16, 17, 33, 64, 65, 100, 129, 200, 300];
+	for par in bound_pars() {
+		for lookahead_off in [false, true] {
+			let params = LuParams {
+				lookahead_off,
+				..LuParams::default()
+			};
+			for m in sizes {
+				for n in sizes {
+					for cs in [m.max(1), 1024 * m.div_ceil(1024).max(1)] {
+						let cs = cs as isize;
+						let bound = LuPlan::new_with::<T, B>(
+							backend, m, n, cs, par, &params,
+						)
+						.scratch();
+						let walk = lu_in_place_scratch_walk::<T, B>(
+							backend, m, n, cs, par, &params,
+						);
+						assert!(
+							bound.holds(&walk),
+							"lu {m} x {n} (cs {cs}, look-ahead off: {lookahead_off}) on \
+							 {par:?}: {bound:?} does not hold {walk:?}"
+						);
+					}
+				}
+			}
+		}
+	}
+}

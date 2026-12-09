@@ -420,7 +420,7 @@ pub(crate) fn matvec_colmajor_scratch<T: ComplexField>(
 
 /// The depth below which a team always splits the rows of a column-major matrix-vector
 /// product.
-const DEPTH_SPLIT_MIN_DEPTH: usize = 1024;
+pub(crate) const DEPTH_SPLIT_MIN_DEPTH: usize = 1024;
 /// The size of the matrix, in bytes, above which the depth is split.
 const DEPTH_SPLIT_MIN_BYTES: usize = 8 << 20;
 /// The size of a column, in bytes, at or below which the depth is split.
