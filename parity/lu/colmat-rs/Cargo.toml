@@ -1,0 +1,19 @@
+# The colmat-rs side of the LU parity check (#88): see `../README.md`. Its own workspace, with its
+# own `Cargo.lock`, so that colmat-rs builds with the dependencies it ships with (this repository's
+# `[patch.crates-io]` of `t4a-gemm` does not reach it).
+[package]
+name = "lu-parity-colmat-rs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+# colmat-rs at the commit of the LLT parity check (`../../llt`); its LU (`linalg/lu/partial_pivoting`)
+# is that of `45a5be2`, the source of the port, apart from its tests.
+colmat = { git = "https://github.com/tensor4all/colmat-rs", rev = "55bf149f2270cbb0434610b5b892678ae1d982ad", default-features = false, features = ["std", "threadteam"] }
+
+[profile.release]
+debug = false
+
+[workspace]

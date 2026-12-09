@@ -9,6 +9,25 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `colmat-lapack` (#88; #54 stage 3): the LU factorization with partial pivoting
+  (`lu::lu_in_place`, `lu_in_place_scratch`) and its solve (`lu_solve_in_place`,
+  `lu_solve_in_place_scratch`), ported from colmat-rs's recursion (`45a5be2`,
+  `linalg/lu/partial_pivoting/factor.rs` and `solve.rs`) on the backend's `lu_leaf`, `swap_rows`,
+  `trsm` and `matmul`. As the maintainer decided on #88: column-major only (a row-major `a`
+  panics before it is written); `LuInfo { transposition_count }` only, rank truncation left for
+  later; the widths of the trailing update, the swap stage and the look-ahead are colmat-rs's
+  formulas on `colmat-base`'s `Rates::gemm_mac` and `Rates::lu_swap`. The scratch follows #87:
+  the concurrent chunks and the look-ahead panel take regions of the caller-backed stack, and the
+  query and the run size them from the same `ParShape`; nothing allocates. What changed in this
+  trial is listed in the module documentation (`colmat_lapack::lu`): the primitives in place of
+  colmat-rs's inline code, `usize` transpositions (#78), and widths decided from `Par`'s shape. `colmat-base` gains `ParShape::narrowed`, the shape of the part of a `Par` that
+  `with_width` hands a region. `parity/lu` checks the bits of the factor, the permutation and the
+  transposition count against colmat-rs (`f64`, `f32`; orders 256, 512, 1024; `Par::Seq` and a
+  team of 4), in CI's `parity` job. The tests (`crates/colmat-lapack/tests/lu.rs` on
+  `GenericBackend`, `crates/colmat-core/tests/lu.rs` on `NativeBackend`) check `P·A - L·U` and
+  the solve's residual against their bounds, `|L| ≤ 1` (`√2` complex), the permutation and its
+  parity, singular and NaN columns, teams of 2 to 8 with the same bits twice, and the look-ahead
+  on and off.
 - `colmat-primitives`, `colmat-kernels` (#78; #54 stage 3, #60 step 4): the leaf of the LU
   factorization with partial pivoting (`lu_leaf`) as a backend primitive, the second of the two
   LU primitives approved on #78. `Backend<T>` gains `lu_leaf_plan(LuLeafCall, ParShape)`,

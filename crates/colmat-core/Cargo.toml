@@ -53,3 +53,8 @@ workspace = true
 [[example]]
 name = "llt_parity"
 required-features = ["threadteam"]
+
+# The parity check of the LU driver with colmat-rs (#88, `parity/lu`): it runs on a team.
+[[example]]
+name = "lu_parity"
+required-features = ["threadteam"]

@@ -799,3 +799,18 @@ fn the_padding_check_flags_every_slot_outside_the_view() {
 		}
 	}
 }
+
+#[test]
+fn narrowed_gives_the_shape_of_a_region() {
+	use crate::ParShape;
+	assert!(ParShape::Seq.narrowed(4) == ParShape::Seq);
+	#[cfg(feature = "threadteam")]
+	{
+		let team = ParShape::team(8);
+		assert!(team.narrowed(0) == ParShape::Seq);
+		assert!(team.narrowed(1) == ParShape::Seq);
+		assert!(team.narrowed(3) == ParShape::team(3));
+		assert!(team.narrowed(8) == team);
+		assert!(team.narrowed(12) == team);
+	}
+}

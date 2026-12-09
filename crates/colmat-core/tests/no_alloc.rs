@@ -660,6 +660,74 @@ fn native_llt_allocates_nothing_from_the_first_call() {
 	on_fresh_threads(check_native_llt);
 }
 
+/// The LU driver of `colmat-lapack` (#88) on the native backend, with a stack of its scratch:
+/// the factorization (the recursion, the concurrent chunks of the trailing update and, where it
+/// pays, the look-ahead) and the solve.
+fn check_native_lu(mut par: Par<'_>) {
+	use colmat_core::NativeBackend;
+	use colmat_lapack::lu::{
+		lu_in_place, lu_in_place_scratch, lu_solve_in_place,
+		lu_solve_in_place_scratch,
+	};
+	let degree = par.degree();
+	for n in [40usize, 129, 300, 513] {
+		let mut a = Mat::from_fn(n, n, |i, j| {
+			((i * 7 + j * 13 + i * j) % 23) as f64 - 11.0
+		});
+		let mut perm = vec![0usize; n];
+		let mut perm_inv = vec![0usize; n];
+		let mut buf = MemBuffer::new(
+			lu_in_place_scratch::<f64, _>(
+				&NativeBackend,
+				n,
+				n,
+				a.col_stride(),
+				par.shape(),
+			)
+			.caller_backed(par.degree()),
+		);
+		let n_alloc = allocations(|| {
+			lu_in_place(
+				&NativeBackend,
+				a.as_mut().as_dyn_stride_mut(),
+				&mut perm,
+				&mut perm_inv,
+				par.reborrow(),
+				MemStack::new(&mut buf),
+			);
+		});
+		assert_eq!(n_alloc, 0, "native lu f64 {n} on {degree}");
+		let p = colmat_core::perm::PermRef::new_checked(&perm, &perm_inv, n);
+		let mut x = Mat::from_fn(n, 7, |i, j| (i + j) as f64);
+		let mut buf = MemBuffer::new(
+			lu_solve_in_place_scratch::<usize, f64, _>(
+				&NativeBackend,
+				n,
+				7,
+				(1, x.col_stride()),
+				par.shape(),
+			)
+			.caller_backed(par.degree()),
+		);
+		let n_alloc = allocations(|| {
+			lu_solve_in_place(
+				&NativeBackend,
+				a.as_ref().as_dyn_stride(),
+				p,
+				x.as_mut().as_dyn_stride_mut(),
+				par.reborrow(),
+				MemStack::new(&mut buf),
+			)
+		});
+		assert_eq!(n_alloc, 0, "native lu solve f64 {n} on {degree}");
+	}
+}
+
+#[test]
+fn native_lu_allocates_nothing_from_the_first_call() {
+	on_fresh_threads(check_native_lu);
+}
+
 /// Runs `f` on a team of `width` participants whose members are marked as participating.
 #[cfg(feature = "threadteam")]
 fn with_marked_team(width: usize, f: impl FnOnce(Par<'_>)) {

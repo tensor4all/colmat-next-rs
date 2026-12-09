@@ -134,6 +134,26 @@ impl ParShape {
 			Self::Team(n, _) => n.get(),
 		}
 	}
+
+	/// The shape of the part of a `Par` of this shape that
+	/// [`with_width`](crate::utils::thread::with_width) hands a region of `width`: `Seq` when
+	/// `width` or the degree is below two, this shape when `width` is the degree or more, and
+	/// otherwise a team of `width` with the same dispatch costs. A driver sizes the scratch of
+	/// such a region with it (#88).
+	#[inline]
+	pub fn narrowed(self, width: usize) -> Self {
+		if width < 2 || self.degree() < 2 {
+			return Self::Seq;
+		}
+		if width >= self.degree() {
+			return self;
+		}
+		match self {
+			Self::Seq => Self::Seq,
+			#[cfg(feature = "threadteam")]
+			Self::Team(_, costs) => Self::Team(NonZeroUsize::new(width).unwrap(), costs),
+		}
+	}
 }
 
 impl Par<'_> {
