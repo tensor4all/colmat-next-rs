@@ -17,13 +17,18 @@ use colmat_traits::ComplexField;
 use colmat_traits::math_utils::*;
 use dyn_stack::{MemBuffer, MemStack};
 
+/// The value above the diagonal, which the factorization must neither read nor write: finite,
+/// so that a write shows as changed bits (a NaN sentinel hid them, #89), and about `10^18`, so
+/// that a read that reaches the lower triangle shows in its residual.
+pub fn above<T: Scalar>() -> T {
+	T::from_parts(-6.5e18, 2.25e18)
+}
+
 /// A diagonally dominant Hermitian matrix of order `n`: a real diagonal between 1 and 2, the
-/// other entries within `1/n` in each part; NaN above the diagonal, which the factorization must
-/// neither read nor write.
+/// other entries within `1/n` in each part; [`above`] above the diagonal.
 pub fn hermitian<T: Scalar>(rng: &mut Rng, n: usize) -> Mat<T> {
 	let scale = 1.0 / n.max(1) as f64;
-	let mut m =
-		Mat::<T>::from_fn(n, n, |_, _| T::from_parts(f64::NAN, f64::NAN));
+	let mut m = Mat::<T>::from_fn(n, n, |_, _| above());
 	for j in 0..n {
 		for i in j..n {
 			let (re, im) = (rng.next(), rng.next());
@@ -114,7 +119,7 @@ pub fn on_width<R>(width: usize, f: impl FnOnce(Par<'_>) -> R) -> R {
 	}
 }
 
-/// Checks the factor `l` of `values`: NaN still above the diagonal, and every residual of the
+/// Checks the factor `l` of `values`: [`above`] still above the diagonal, bit for bit, and every residual of the
 /// lower triangle of `L·Lᴴ - A` within the leaf's bound, except the diagonal of the pivots in
 /// `regularized`, whose entry must be `sqrt(delta)`.
 #[track_caller]
@@ -130,9 +135,12 @@ pub fn check_factor<T: Scalar>(
 	for j in 0..n {
 		for i in 0..j {
 			let (re, im) = l[(i, j)].to_parts();
+			let (want_re, want_im) = above::<T>().to_parts();
 			assert!(
-				re.is_nan() && (T::IS_REAL || im.is_nan()),
-				"{ctx}: ({i}, {j}) above the diagonal was written"
+				re.to_bits() == want_re.to_bits()
+					&& im.to_bits() == want_im.to_bits(),
+				"{ctx}: ({i}, {j}) above the diagonal was written: {:?}",
+				l[(i, j)]
 			);
 		}
 		if regularized.contains(&j) {
@@ -254,7 +262,7 @@ pub fn regularizes<T: Scalar, B: Backend<T>>(backend: &B) {
 				if i >= j {
 					T::from_parts(1.0, 0.0)
 				} else {
-					T::from_parts(f64::NAN, f64::NAN)
+					above()
 				}
 			});
 			let (r, l) = factor(backend, &ones, row_major, 1, &reg);

@@ -309,6 +309,19 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- `colmat-primitives` (#89, option (i)): the Cholesky leaf's SIMD kernel no longer reads or
+  writes above the diagonal of a column-major `a`, as its contract and the Cholesky driver's
+  state. The kernel, ported from colmat-rs `45a5be2`, updated and scaled rows `start..n` of
+  every column of a row batch, so for the batch's own columns it overwrote the strictly upper
+  part of the batch's diagonal block (`4 · lanes` rows) with intermediate values. A column `j`
+  of the batch now runs on rows `j..n`. Each entry's chain of fused multiply-adds is unchanged,
+  so the factor keeps its bits. The staging buffer still fills that block; dropping the fill is
+  a later change.
+  - The checks of the leaf (`potrf_leaf_*` in the conformance suite) and of the driver
+    (`colmat-lapack`'s tests) put a finite sentinel of about `10^18` above the diagonal and
+    compare its bits afterwards, instead of a NaN that had to stay NaN: arithmetic on a NaN
+    gives a NaN, which hid the writes. A read that reached the lower triangle would show in the
+    residual. With the old kernel, both checks now fail.
 - CI and tests (#84): the weekly Miri jobs finish within their 60-minute limit again. On
   2026-12-06 both ran out of time: the tests added since 2026-11-29 (trsm, the Cholesky leaf and
   driver, `swap_rows`) had grown them past it.
