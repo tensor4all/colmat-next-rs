@@ -4,6 +4,7 @@
 //! routine of this crate.
 //!
 //! - [`cholesky`]: the Cholesky factorization and its solve (#75; #54 stage 2).
+//! - [`lu`]: the LU factorization with partial pivoting and its solve (#88; #54 stage 3).
 //!
 //! # Provenance
 //!
@@ -14,3 +15,4 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub mod cholesky;
+pub mod lu;
