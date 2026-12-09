@@ -52,10 +52,9 @@
 //!   factor, is computed as colmat-rs computes it.
 //! - **The staging buffer** comes from the plan's scratch, not from a per-thread buffer
 //!   (`kernel-selection.md` §11.10), so a nested call stages too; colmat-rs fell back to the
-//!   scalar kernel when its buffer was taken. It is taken uninitialised: the copy writes the
-//!   lower triangle, and only the strictly upper part of each batch's diagonal block is set to
-//!   zero (#79, item 6). The kernel no longer reads it (below); dropping that fill is a later
-//!   change (#89).
+//!   scalar kernel when its buffer was taken. It is taken uninitialised and never filled
+//!   (#79, item 6): the copy writes the lower triangle, the only part the kernel reads or
+//!   writes (below, #89).
 //! - **The batch's diagonal block** (#89, option (i)): colmat-rs updates and scales rows
 //!   `start..n` of every column of a row batch, so for the batch's own columns it reads and
 //!   writes the strictly upper part of the batch's diagonal block, and its comment ("the kernels
@@ -63,7 +62,8 @@
 //!   column `j` of the batch runs on rows `j..n` only. Each entry's chain of fused multiply-adds
 //!   is unchanged, so the factor keeps its bits.
 //! - **The pivots' square roots** (colmat-rs's `D`) are kept in the plan's scratch, not in a
-//!   temporary of the caller.
+//!   temporary of the caller, and taken uninitialised (#90; #79, item 6): `Roots` holds the
+//!   ones written so far, and a root is read only after it is written.
 
 use crate::backend::{Backend, Estimate, PotrfLeafCall};
 use crate::mat::MatMut;
@@ -266,16 +266,16 @@ pub fn run_leaf<T: ComplexField>(
 		return Ok(LeafInfo { regularized: 0 });
 	}
 	let reg = Reg::of(regularization);
-	let (mut roots, stack) = stack.make_with::<T::Real>(n, |_| zero());
+	let (roots, stack) = stack.make_uninit::<T::Real>(n);
+	let mut roots = Roots::new(roots);
 	let mut a = a;
 	let result = if let Some(a) = a.rb_mut().try_as_col_major_mut() {
-		simd_leaf(a, &mut roots, &reg, false)
+		simd_leaf(a, &mut roots, &reg)
 	} else if plan.stage {
 		let ld = staged_stride::<T>(n);
-		// taken uninitialised (#79, item 6): the copy below writes the lower triangle, and the
-		// kernel fills the strictly upper part of each batch's diagonal block (`fill_upper`),
-		// which it no longer reads (#89). No other entry is read, and no reference to one is
-		// formed.
+		// taken uninitialised (#79, item 6): the copy below writes the lower triangle, the only
+		// part the kernel reads or writes (#89). No other entry is read, and no reference to one
+		// is formed.
 		let (buf, _) = stack.make_uninit::<T>(ld * n);
 		// SAFETY: `buf` holds `ld * n` elements, with `ld >= n`, so the `n x n` view of column
 		// stride `ld` lies inside it; it is exclusively borrowed for the view's life; an element
@@ -299,7 +299,7 @@ pub fn run_leaf<T: ComplexField>(
 			.rb_mut()
 			.try_as_col_major_mut()
 			.expect("the staging buffer is column-major");
-		let r = simd_leaf(s_cm, &mut roots, &reg, true);
+		let r = simd_leaf(s_cm, &mut roots, &reg);
 		for j in 0..n {
 			for i in j..n {
 				a[(i, j)] = s[(i, j)].clone();
@@ -312,6 +312,57 @@ pub fn run_leaf<T: ComplexField>(
 	result
 		.map(|regularized| LeafInfo { regularized })
 		.map_err(|index| NonPositivePivot { index })
+}
+
+/// The pivots' square roots, in uninitialised scratch (#90; #79, item 6): the first `len`
+/// slots hold the roots of the columns `0..len`, written in column order, and only those are read
+/// or dropped. A column's root is written when the column is factored, before any read of it:
+/// the scaling of the column itself, and of its rows in every later batch.
+struct Roots<'a, R> {
+	slots: &'a mut [core::mem::MaybeUninit<R>],
+	len: usize,
+}
+
+impl<'a, R> Roots<'a, R> {
+	fn new(slots: &'a mut [core::mem::MaybeUninit<R>]) -> Self {
+		Self { slots, len: 0 }
+	}
+
+	/// Writes the root of column `j`, the next one.
+	///
+	/// # Panics
+	///
+	/// When `j` is not the next column, or past the slots.
+	#[inline(always)]
+	fn push(&mut self, j: usize, root: R) {
+		assert!(j == self.len);
+		self.slots[j].write(root);
+		self.len = j + 1;
+	}
+
+	/// The root of column `j`. Unchecked: the kernel reads a root once per column of every batch,
+	/// and a check there costs a measurable share of a small leaf (#90).
+	///
+	/// # Safety
+	///
+	/// The root of column `j` has been written (`j < len`).
+	#[inline(always)]
+	unsafe fn get(&self, j: usize) -> &R {
+		debug_assert!(j < self.len);
+		// SAFETY: `j < len <= slots.len()` (the caller), and the first `len` slots are
+		// initialised (`push`).
+		unsafe { self.slots.get_unchecked(j).assume_init_ref() }
+	}
+}
+
+impl<R> Drop for Roots<'_, R> {
+	fn drop(&mut self) {
+		for slot in &mut self.slots[..self.len] {
+			// SAFETY: the first `len` slots are initialised (`push`), and each is dropped once,
+			// here, as `Roots` is dropped once.
+			unsafe { slot.assume_init_drop() };
+		}
+	}
 }
 
 /// The regularization as the kernels test it.
@@ -359,33 +410,24 @@ fn root<R: colmat_traits::RealField>(diag: R) -> Option<R> {
 // ---------------------------------------------------------------------------------------------
 // The SIMD kernel (colmat-rs `simd_cholesky_matrix` and `simd_cholesky_row_batch`)
 
-/// With `fill_upper`, the strictly upper part of each batch's diagonal block is set to zero
-/// before the batch runs, as the staging buffer did when the kernel read those entries (#79,
-/// item 6). Since #89 the kernel neither reads nor writes them; the fill is removed in a later
-/// change.
+/// The lower triangle of `a` factored in place, in row batches of four registers; the strictly
+/// upper part is neither read nor written (#89).
 fn simd_leaf<T: ComplexField>(
 	a: MatMut<'_, T, usize, usize, ContiguousFwd, isize>,
-	roots: &mut [T::Real],
+	roots: &mut Roots<'_, T::Real>,
 	reg: &Reg<T::Real>,
-	fill_upper: bool,
 ) -> Result<usize, usize> {
-	struct Impl<'a, 'r, T: ComplexField> {
+	struct Impl<'a, 'r, 's, T: ComplexField> {
 		a: MatMut<'a, T, usize, usize, ContiguousFwd, isize>,
-		roots: &'r mut [T::Real],
+		roots: &'r mut Roots<'s, T::Real>,
 		reg: &'r Reg<T::Real>,
-		fill_upper: bool,
 	}
-	impl<T: ComplexField> WithSimd for Impl<'_, '_, T> {
+	impl<T: ComplexField> WithSimd for Impl<'_, '_, '_, T> {
 		type Output = Result<usize, usize>;
 
 		#[inline(always)]
 		fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
-			let Self {
-				a,
-				roots,
-				reg,
-				fill_upper,
-			} = self;
+			let Self { a, roots, reg } = self;
 			let n = a.ncols();
 			// rows in batches of four registers (colmat-rs `simd_cholesky_matrix`)
 			let batch = 4 * P::<T>::lanes::<S>();
@@ -394,37 +436,16 @@ fn simd_leaf<T: ComplexField>(
 			let mut j = 0;
 			while j < n {
 				let j_next = Ord::min(j + batch, n);
-				if fill_upper {
-					for c in j + 1..j_next {
-						for r in j..c {
-							// SAFETY: `r < c < n`, inside the view, and no other borrow of
-							// the element is live.
-							unsafe {
-								a.ptr_inbounds_at_mut(r, c).write(zero())
-							};
-						}
-					}
-				}
 				crate::with_dim!(HEAD, j_next);
 				let head = a.rb_mut().submatrix_mut(0, 0, HEAD, HEAD);
-				count += row_batch::<T, S>(
-					simd,
-					head,
-					&mut roots[..j_next],
-					HEAD.idx_inc(j),
-					reg,
-				)?;
+				count +=
+					row_batch::<T, S>(simd, head, roots, HEAD.idx_inc(j), reg)?;
 				j = j_next;
 			}
 			Ok(count)
 		}
 	}
-	dispatch::<T, _>(Impl {
-		a,
-		roots,
-		reg,
-		fill_upper,
-	})
+	dispatch::<T, _>(Impl { a, roots, reg })
 }
 
 /// Rows `start..n` of the `n x n` `a`, on and below its diagonal: the columns before `start`
@@ -435,7 +456,7 @@ fn simd_leaf<T: ComplexField>(
 fn row_batch<'N, T: ComplexField, S: Simd>(
 	simd: S,
 	a: MatMut<'_, T, Dim<'N>, Dim<'N>, ContiguousFwd, isize>,
-	roots: &mut [T::Real],
+	roots: &mut Roots<'_, T::Real>,
 	start: IdxInc<'N>,
 	reg: &Reg<T::Real>,
 ) -> Result<usize, usize> {
@@ -538,9 +559,12 @@ fn row_batch<'N, T: ComplexField, S: Simd>(
 			if replaced {
 				regularized = Some(j_row);
 			}
-			roots[*j] = root;
+			roots.push(*j, root);
 		}
-		let inv = P::<T>::splat_real(&simd.ctx, &roots[*j].recip());
+		// SAFETY: column `j`'s root is written: above when `j >= start`, and otherwise when its
+		// own batch ran, which returned before this one had it failed.
+		let inv =
+			P::<T>::splat_real(&simd.ctx, &unsafe { roots.get(*j) }.recip());
 		let mul =
 			|x| <P<T> as SimdField<T>>::mul_real(&simd.ctx, x, inv.clone());
 		{
@@ -554,7 +578,8 @@ fn row_batch<'N, T: ComplexField, S: Simd>(
 		}
 		// colmat-rs#332: the scaling left `d / sqrt(delta)` on the diagonal
 		if let Some(j_row) = regularized {
-			aj[j_row] = roots[*j].to_cplx();
+			// SAFETY: written above, as `j >= start` here.
+			aj[j_row] = unsafe { roots.get(*j) }.to_cplx();
 		}
 	}
 	Ok(count)
@@ -607,4 +632,43 @@ pub fn potrf_leaf<T: ComplexField, B: Backend<T>>(
 	equator::assert!(a.nrows() == a.ncols());
 	let plan = backend.potrf_leaf_plan(call, ParShape::Seq);
 	backend.potrf_leaf_run_alloc(&plan, a, regularization, Par::Seq)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Roots;
+	use alloc::rc::Rc;
+	use core::mem::MaybeUninit;
+
+	/// [`Roots`] drops the roots it holds, and only those: a failing pivot leaves the later
+	/// slots unwritten.
+	#[test]
+	fn roots_drop_what_was_written() {
+		let token = Rc::new(());
+		let mut slots = [const { MaybeUninit::<Rc<()>>::uninit() }; 5];
+		{
+			let mut roots = Roots::new(&mut slots);
+			for j in 0..3 {
+				roots.push(j, token.clone());
+			}
+			// SAFETY: column 2's root is written.
+			assert!(Rc::ptr_eq(unsafe { roots.get(2) }, &token));
+			assert!(Rc::strong_count(&token) == 4);
+		}
+		assert!(Rc::strong_count(&token) == 1);
+	}
+
+	/// The roots are written in column order.
+	#[cfg(feature = "std")]
+	#[test]
+	fn roots_are_written_in_column_order() {
+		let mut slots = [const { MaybeUninit::<f64>::uninit() }; 4];
+		let mut roots = Roots::new(&mut slots);
+		roots.push(0, 1.0);
+		let skipped =
+			std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+				roots.push(2, 2.0);
+			}));
+		assert!(skipped.is_err());
+	}
 }

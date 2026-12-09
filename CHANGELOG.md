@@ -133,6 +133,17 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `colmat-primitives` (#90; #79 item 6; the follow-up of #89): the Cholesky leaf initialises
+  nothing it does not read. The staged path no longer sets the strictly upper part of each
+  batch's diagonal block to zero: since #89 the kernel neither reads nor writes it. The pivots'
+  square roots are taken from the scratch uninitialised; a small holder (`Roots`) writes them in
+  column order, drops only the ones written (for a real type with a destructor) and reads a
+  root only after it is written. Its read is unchecked, as a check there cost up to 10 % of a
+  leaf of order 16 on an Apple M1 Pro; the order is stated at each read. The arithmetic is
+  unchanged, so the factor keeps its bits (`parity/llt`, the conformance suite). No measurable
+  speed-up is claimed: the LLT driver's time on `f64` and `c64` at orders 8 to 128 stays within
+  the timer's resolution (42 ns) to three of its ticks of `main`, and removing the unused fill
+  alone shows the same differences, which are of the code layout.
 - `colmat-base`, `colmat-primitives` (#86, fixes 3–4): the conformance helpers do less work
   per check, for Miri. `trsm_residual` sums only the terms of row `i` inside the triangle (the
   others were zeros it skipped, so the sums keep their order and their bits), and the solve's
@@ -316,7 +327,7 @@ All notable changes are recorded here. The format follows
   part of the batch's diagonal block (`4 · lanes` rows) with intermediate values. A column `j`
   of the batch now runs on rows `j..n`. Each entry's chain of fused multiply-adds is unchanged,
   so the factor keeps its bits. The staging buffer still fills that block; dropping the fill is
-  a later change.
+  a later change (#90, under "Changed").
   - The checks of the leaf (`potrf_leaf_*` in the conformance suite) and of the driver
     (`colmat-lapack`'s tests) put a finite sentinel of about `10^18` above the diagonal and
     compare its bits afterwards, instead of a NaN that had to stay NaN: arithmetic on a NaN
