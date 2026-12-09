@@ -84,8 +84,9 @@
 //!   `c·ε·(|L|·|Lᴴ|)`, the componentwise backward error of the Cholesky factorization (Higham,
 //!   ibid., Theorem 10.3: `γ_{n+1}·|L|·|Lᴴ|`), doubled as for the solve. `c` is a value per case
 //!   ([`PotrfLeafBound`]), `2·(n + 2)` by default, as for the solve. The matrices are diagonally
-//!   dominant and Hermitian, with NaN above the diagonal, which must still be NaN after the
-//!   leaf (neither read nor written).
+//!   dominant and Hermitian, with a finite sentinel of about `10^18` above the diagonal, which
+//!   must keep its bits after the leaf (not written; a read that reached the lower triangle would
+//!   break its residual). A NaN sentinel hid writes, as arithmetic on a NaN gives a NaN (#89).
 //! - **The regularization** ([`potrf_leaf_regularizes`]): the count of replaced pivots, their
 //!   diagonal entry `sqrt(delta)` exactly (colmat-rs#332), the residual elsewhere, and the index
 //!   of the first failing pivot without it.

@@ -114,17 +114,31 @@ impl PotrfLeafBound {
 	}
 }
 
+/// The value above the diagonal, which the leaf must neither read nor write. It is finite, so
+/// that a write shows as changed bits (a NaN sentinel hid them, #89: arithmetic on a NaN gives a
+/// NaN), and large, about `10^18` (finite in `f32` too), so that a read that reaches the lower
+/// triangle shows in its residual.
+fn above<T: Scalar>() -> T {
+	T::from_parts(-6.5e18, 2.25e18)
+}
+
+/// Whether `v` has the bits of [`above`].
+fn is_above<T: Scalar>(v: T) -> bool {
+	let (re, im) = v.to_parts();
+	let (want_re, want_im) = above::<T>().to_parts();
+	re.to_bits() == want_re.to_bits() && im.to_bits() == want_im.to_bits()
+}
+
 /// The entries of a diagonally dominant Hermitian matrix of order `n`, column-major, on its
 /// lower triangle: a real diagonal between 1 and 2, the other entries within `1/n` in each part.
-/// NaN above the diagonal, which the leaf must neither read nor write.
+/// [`above`] above the diagonal.
 fn hermitian<T: Scalar>(rng: &mut Rng, n: usize) -> Vec<T> {
-	let nan = T::from_parts(f64::NAN, f64::NAN);
 	let scale = 1.0 / n.max(1) as f64;
 	(0..n * n)
 		.map(|ij| {
 			let (i, j) = (ij % n, ij / n);
 			if i < j {
-				return nan;
+				return above();
 			}
 			let (re, im) = (rng.next(), rng.next());
 			if i == j {
@@ -204,7 +218,7 @@ fn factor<T: Scalar, B: Backend<T>>(
 }
 
 /// Checks a factor `l` of the lower triangle of `vals` (order `n`): every entry above the
-/// diagonal still NaN, the padding untouched, and every residual of the lower triangle within its
+/// diagonal still [`above`], bit for bit, the padding untouched, and every residual of the lower triangle within its
 /// bound, except the diagonal of the pivots in `regularized`, whose entry must be `sqrt(delta)`.
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
@@ -221,9 +235,8 @@ fn check_factor<T: Scalar>(
 	for j in 0..n {
 		for i in 0..j {
 			let v = l.get(i, j);
-			let (re, im) = v.to_parts();
 			assert!(
-				re.is_nan() && (T::IS_REAL || im.is_nan()),
+				is_above(v),
 				"{ctx}: ({i}, {j}) above the diagonal was written: {v:?}"
 			);
 		}
@@ -249,8 +262,8 @@ fn check_factor<T: Scalar>(
 			);
 			assert!(
 				res <= bound,
-				"{ctx}: ({i}, {j}) residual {res:e} > {bound:e} (a NaN is a read above the \
-				 diagonal)"
+				"{ctx}: ({i}, {j}) residual {res:e} > {bound:e} (a residual near 10^18 is a \
+				 read above the diagonal)"
 			);
 		}
 	}
@@ -268,8 +281,8 @@ fn orders() -> Vec<usize> {
 }
 
 /// The residual of the leaf, element by element (see the [suite's
-/// documentation](crate::conformance)), on diagonally dominant Hermitian matrices with NaN above
-/// the diagonal: every order of `orders`, on the 16 layouts in turn through
+/// documentation](crate::conformance)), on diagonally dominant Hermitian matrices with a finite
+/// sentinel above the diagonal: every order of `orders`, on the 16 layouts in turn through
 /// [`Backend::potrf_leaf_run`], [`Backend::potrf_leaf_run_alloc`] and [`potrf_leaf`]; without
 /// regularization, so `E = 0`, and with one that replaces no pivot. The padding of the buffer
 /// must be untouched, and nothing above the diagonal written. Under Miri, every layout once
@@ -382,11 +395,10 @@ pub fn potrf_leaf_regularizes<T: Scalar, B: Backend<T>>(backend: &B) {
 		for layout in [(1, n as isize), (n as isize, 1)] {
 			for entry in [Entry::Run, Entry::RunAlloc, Entry::Driver] {
 				let ctx = format!("{name} {n}x{n} {layout:?} {entry:?}");
-				let nan = T::from_parts(f64::NAN, f64::NAN);
 				let ones: Vec<T> = (0..n * n)
 					.map(|ij| {
 						if ij % n < ij / n {
-							nan
+							above()
 						} else {
 							T::from_parts(1.0, 0.0)
 						}

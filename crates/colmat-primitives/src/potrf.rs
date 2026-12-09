@@ -53,8 +53,15 @@
 //! - **The staging buffer** comes from the plan's scratch, not from a per-thread buffer
 //!   (`kernel-selection.md` §11.10), so a nested call stages too; colmat-rs fell back to the
 //!   scalar kernel when its buffer was taken. It is taken uninitialised: the copy writes the
-//!   lower triangle, and only the strictly upper part of each batch's diagonal block, which the
-//!   kernel reads, is set to zero (#79, item 6).
+//!   lower triangle, and only the strictly upper part of each batch's diagonal block is set to
+//!   zero (#79, item 6). The kernel no longer reads it (below); dropping that fill is a later
+//!   change (#89).
+//! - **The batch's diagonal block** (#89, option (i)): colmat-rs updates and scales rows
+//!   `start..n` of every column of a row batch, so for the batch's own columns it reads and
+//!   writes the strictly upper part of the batch's diagonal block, and its comment ("the kernels
+//!   neither read nor write the strict upper one") does not hold for an in-place `a`. Here a
+//!   column `j` of the batch runs on rows `j..n` only. Each entry's chain of fused multiply-adds
+//!   is unchanged, so the factor keeps its bits.
 //! - **The pivots' square roots** (colmat-rs's `D`) are kept in the plan's scratch, not in a
 //!   temporary of the caller.
 
@@ -266,8 +273,9 @@ pub fn run_leaf<T: ComplexField>(
 	} else if plan.stage {
 		let ld = staged_stride::<T>(n);
 		// taken uninitialised (#79, item 6): the copy below writes the lower triangle, and the
-		// kernel fills the strictly upper part of each batch's diagonal block before it reads it
-		// (`fill_upper`). No other entry is read, and no reference to one is formed.
+		// kernel fills the strictly upper part of each batch's diagonal block (`fill_upper`),
+		// which it no longer reads (#89). No other entry is read, and no reference to one is
+		// formed.
 		let (buf, _) = stack.make_uninit::<T>(ld * n);
 		// SAFETY: `buf` holds `ld * n` elements, with `ld >= n`, so the `n x n` view of column
 		// stride `ld` lies inside it; it is exclusively borrowed for the view's life; an element
@@ -352,9 +360,9 @@ fn root<R: colmat_traits::RealField>(diag: R) -> Option<R> {
 // The SIMD kernel (colmat-rs `simd_cholesky_matrix` and `simd_cholesky_row_batch`)
 
 /// With `fill_upper`, the strictly upper part of each batch's diagonal block is set to zero
-/// before the batch runs: the kernel reads and writes those entries (rows `j..j_next` of the
-/// batch's columns), though they never reach the lower triangle. The staging buffer sets it, as
-/// it is taken uninitialised (#79, item 6).
+/// before the batch runs, as the staging buffer did when the kernel read those entries (#79,
+/// item 6). Since #89 the kernel neither reads nor writes them; the fill is removed in a later
+/// change.
 fn simd_leaf<T: ComplexField>(
 	a: MatMut<'_, T, usize, usize, ContiguousFwd, isize>,
 	roots: &mut [T::Real],
@@ -419,9 +427,9 @@ fn simd_leaf<T: ComplexField>(
 	})
 }
 
-/// Rows `start..n` of every column of the `n x n` `a`: the columns before `start` are updated
-/// and scaled by their pivots' roots, and the columns from `start` on are factored, their
-/// pivots regularized. Returns the number of regularized pivots, or the index of the first
+/// Rows `start..n` of the `n x n` `a`, on and below its diagonal: the columns before `start`
+/// are updated and scaled by their pivots' roots on rows `start..n`, and each column `j` from
+/// `start` on is factored on rows `j..n`, its pivot regularized. Returns the number of regularized pivots, or the index of the first
 /// failing one (colmat-rs `simd_cholesky_row_batch`, with `is_llt`).
 #[inline(always)]
 fn row_batch<'N, T: ComplexField, S: Simd>(
@@ -433,19 +441,26 @@ fn row_batch<'N, T: ComplexField, S: Simd>(
 ) -> Result<usize, usize> {
 	let mut a = a;
 	let n = a.ncols();
-	crate::with_dim!(TAIL, *n - *start);
-	let simd = SimdCtx::<T, S>::new_force_mask(simd, TAIL);
-	let (indices, tail) = simd.indices();
-	let Some(tail) = tail else {
-		unreachable!("a forced mask has a tail")
-	};
+	let raw = simd;
 	let mut count = 0usize;
 	for j in n.indices() {
+		// The rows of column `j` the batch updates: `start..n` for a column before the batch,
+		// and `j..n` for one of the batch's own columns, so that the strictly upper part of the
+		// batch's diagonal block is neither read nor written (#89, option (i)). colmat-rs runs
+		// every column on rows `start..n`. Each entry's chain of fused multiply-adds is the same
+		// either way, as the entries are independent of each other.
+		let first: IdxInc<'N> = if *j >= *start { j.into() } else { start };
+		crate::with_dim!(ROWS, *n - *first);
+		let simd = SimdCtx::<T, S>::new_force_mask(raw, ROWS);
+		let (indices, tail) = simd.indices();
+		let Some(tail) = tail else {
+			unreachable!("a forced mask has a tail")
+		};
 		crate::with_dim!(LEFT, *j);
 		let (a_0, aj) = a.rb_mut().split_at_col_mut(j.into());
 		let a_0 = a_0.rb().as_col_shape(LEFT);
-		let a10 = a_0.subrows(start, TAIL);
-		let mut aj = aj.col_mut(0).subrows_mut(start, TAIL);
+		let a10 = a_0.subrows(first, ROWS);
+		let mut aj = aj.col_mut(0).subrows_mut(first, ROWS);
 		{
 			let mut aj = aj.rb_mut();
 			let mut iter = indices.clone();
@@ -513,7 +528,8 @@ fn row_batch<'N, T: ComplexField, S: Simd>(
 		}
 		let mut regularized = None;
 		if *j >= *start {
-			let j_row = TAIL.idx(*j - *start);
+			// row `j` is the first of the column's rows
+			let j_row = ROWS.idx(0);
 			let (diag, replaced) = reg.apply(aj[j_row].real());
 			count += replaced as usize;
 			let Some(root) = root(diag) else {
