@@ -34,6 +34,10 @@ macro_rules! on {
 				common::rejects_a_row_major_matrix::<$T, _>(&NativeBackend);
 			}
 			#[test]
+			fn scratch_bound_holds_the_walk() {
+				common::scratch_bound_holds_the_walk::<$T, _>(&NativeBackend);
+			}
+			#[test]
 			fn scratch_is_a_function_of_its_inputs() {
 				common::scratch_is_a_function_of_its_inputs::<$T, _>(&NativeBackend);
 			}

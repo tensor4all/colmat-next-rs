@@ -108,8 +108,10 @@ use colmat_base::utils::thread::{
 };
 use colmat_base::workspace::{ScratchReq, carve, region_bytes, take_region};
 use colmat_base::{Accum, Conj, Par, ParShape};
-use colmat_primitives::backend::{Backend, LuLeafCall, SwapRowsCall};
-use colmat_primitives::matmul::{matmul_scratch, matmul_with_scratch};
+use colmat_primitives::backend::{Backend, LuLeafCall, SwapRowsCall, TrsmCall};
+use colmat_primitives::matmul::{
+	matmul_scratch, matmul_scratch_bound, matmul_with_scratch,
+};
 use colmat_primitives::trsm::{Triangular, trsm_scratch, trsm_with_scratch};
 use colmat_traits::math_utils::*;
 use colmat_traits::{ComplexField, SignedIndex};
@@ -299,10 +301,177 @@ struct Lu<'a, B> {
 // ---------------------------------------------------------------------------------------------
 // The scratch
 
+/// The plan of [`lu_in_place`]: the shape and column stride of `a`, the parallelism, and the
+/// scratch the factorization takes. `Copy`, and cheap to make: the scratch is a bound computed
+/// from a few plans at the largest shapes the recursion runs, not a walk of the recursion (#83).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LuPlan {
+	nrows: usize,
+	ncols: usize,
+	col_stride: isize,
+	par: ParShape,
+	scratch: ScratchReq,
+}
+
+impl LuPlan {
+	/// The plan of [`lu_in_place`] for an `nrows x ncols` column-major `a` of column stride
+	/// `col_stride` on a `Par` of shape `par`, on `backend`.
+	pub fn new<T: ComplexField, B: Backend<T>>(
+		backend: &B,
+		nrows: usize,
+		ncols: usize,
+		col_stride: isize,
+		par: ParShape,
+	) -> Self {
+		Self::new_with::<T, B>(
+			backend,
+			nrows,
+			ncols,
+			col_stride,
+			par,
+			&LuParams::default(),
+		)
+	}
+
+	/// [`LuPlan::new`] for [`lu_in_place_with`] with `params`. Not part of the interface.
+	#[doc(hidden)]
+	pub fn new_with<T: ComplexField, B: Backend<T>>(
+		backend: &B,
+		nrows: usize,
+		ncols: usize,
+		col_stride: isize,
+		par: ParShape,
+		params: &LuParams,
+	) -> Self {
+		let size = Ord::min(nrows, ncols);
+		let scratch = ScratchReq::shared(StackReq::new::<usize>(size)).and(
+			recursion_bound::<T, B>(
+				backend,
+				nrows,
+				ncols,
+				col_stride,
+				par,
+				!params.lookahead_off,
+			),
+		);
+		Self {
+			nrows,
+			ncols,
+			col_stride,
+			par,
+			scratch,
+		}
+	}
+
+	/// The scratch of the factorization, in three classes: [`lu_in_place`] takes it
+	/// caller-backed on the degree of the plan's `par`.
+	#[inline]
+	pub fn scratch(&self) -> ScratchReq {
+		self.scratch
+	}
+
+	/// The number of rows the plan is for.
+	#[inline]
+	pub fn nrows(&self) -> usize {
+		self.nrows
+	}
+
+	/// The number of columns the plan is for.
+	#[inline]
+	pub fn ncols(&self) -> usize {
+		self.ncols
+	}
+
+	/// The column stride the plan is for.
+	#[inline]
+	pub fn col_stride(&self) -> isize {
+		self.col_stride
+	}
+
+	/// The parallelism the plan is for.
+	#[inline]
+	pub fn par(&self) -> ParShape {
+		self.par
+	}
+}
+
+/// A bound on the scratch of the recursion of an `m x ncols` factorization on `par`, and of the
+/// solve of a wide matrix's right part, without the transpositions in front. Every step of the
+/// recursion is at most this shape, on `par` or a narrowing of it, and the backend's scratch is
+/// monotone in both ([`Backend::trsm_scratch`]), so plans at the largest shapes stand for all:
+///
+/// - the leaves: at most `m` rows and `min(size, leaf)` columns, column-major;
+/// - the row swaps: at most `m` rows, `ncols` columns and `size` swaps;
+/// - the unit lower solves (each chunk of a trailing update, and the wide part): at most `size`
+///   of order and `ncols` right-hand sides, contiguous rows;
+/// - the products of the trailing updates: at most `m x ncols x size`;
+/// - on a team, the chunks of a trailing update side by side, each a region of one participant
+///   (at most `min(degree, ncols / MIN_CHUNK_COLS)` of them);
+/// - on a team of at least `LOOKAHEAD_MIN_WIDTH` with look-ahead on, the look-ahead panel's own
+///   factorization (at most `LOOKAHEAD_PANEL` columns, on one thread) in front of a product.
+fn recursion_bound<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	m: usize,
+	ncols: usize,
+	cs: isize,
+	par: ParShape,
+	lookahead: bool,
+) -> ScratchReq {
+	let size = Ord::min(m, ncols);
+	if size == 0 {
+		return ScratchReq::EMPTY;
+	}
+	let leaf = leaf_width::<T>();
+	let w = Ord::min(size, leaf);
+	let mut req = backend.lu_leaf_scratch(
+		&backend
+			.lu_leaf_plan(LuLeafCall::new(m, w, 0, w, 1, cs), ParShape::Seq),
+	);
+	if size == ncols && size <= leaf {
+		return req;
+	}
+	let solve = backend.trsm_scratch(
+		&backend.trsm_plan(TrsmCall::new(size, ncols, true, 1, cs), par),
+	);
+	req = req.or(solve);
+	if size <= leaf {
+		return req;
+	}
+	let swap = backend.swap_rows_scratch(
+		&backend.swap_rows_plan(SwapRowsCall::new(m, ncols, size, 1, cs), par),
+	);
+	let product = matmul_scratch_bound(backend, m, ncols, size, par);
+	req = req.or(swap).or(product);
+	let degree = par.degree();
+	if degree >= 2 {
+		// one chunk on one participant: its swaps and its solve on `Par::Seq`, which the
+		// backend's scratch on `par` holds
+		let chunk = swap.or(solve).caller_backed_bytes(1);
+		let parts = Ord::min(degree, Ord::max(1, ncols / MIN_CHUNK_COLS));
+		req = req.or(ScratchReq::shared(StackReq::new::<u8>(
+			chunk.saturating_mul(parts),
+		)));
+	}
+	if lookahead && degree >= LOOKAHEAD_MIN_WIDTH {
+		let panel = recursion_bound::<T, B>(
+			backend,
+			m,
+			Ord::min(ncols, LOOKAHEAD_PANEL),
+			cs,
+			ParShape::Seq,
+			false,
+		)
+		.caller_backed_bytes(1);
+		req =
+			req.or(ScratchReq::shared(StackReq::new::<u8>(panel)).and(product));
+	}
+	req
+}
+
 /// The scratch of [`lu_in_place`] for an `nrows x ncols` column-major `a` of column stride
-/// `col_stride` on a `Par` of shape `par`, on `backend`, in three classes ([`ScratchReq`], #79).
-/// The stack of [`lu_in_place`] holds it caller-backed on the degree of `par`
-/// ([`ScratchReq::caller_backed`]).
+/// `col_stride` on a `Par` of shape `par`, on `backend`, in three classes ([`ScratchReq`], #79):
+/// [`LuPlan::scratch`]. The stack of [`lu_in_place`] holds it caller-backed on the degree of
+/// `par` ([`ScratchReq::caller_backed`]).
 pub fn lu_in_place_scratch<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	nrows: usize,
@@ -310,19 +479,28 @@ pub fn lu_in_place_scratch<T: ComplexField, B: Backend<T>>(
 	col_stride: isize,
 	par: ParShape,
 ) -> ScratchReq {
-	lu_in_place_scratch_with(
-		backend,
-		nrows,
-		ncols,
-		col_stride,
-		par,
-		&LuParams::default(),
-	)
+	LuPlan::new::<T, B>(backend, nrows, ncols, col_stride, par).scratch()
 }
 
 /// [`lu_in_place_scratch`] for [`lu_in_place_with`] with `params`. Not part of the interface.
 #[doc(hidden)]
 pub fn lu_in_place_scratch_with<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	nrows: usize,
+	ncols: usize,
+	col_stride: isize,
+	par: ParShape,
+	params: &LuParams,
+) -> ScratchReq {
+	LuPlan::new_with::<T, B>(backend, nrows, ncols, col_stride, par, params)
+		.scratch()
+}
+
+/// The scratch of [`lu_in_place_with`] by a walk of the whole recursion, every step's plan
+/// built: what [`lu_in_place_scratch_with`] was before #83, the reference its bound is tested
+/// against. Not part of the interface.
+#[doc(hidden)]
+pub fn lu_in_place_scratch_walk<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	nrows: usize,
 	ncols: usize,
@@ -543,14 +721,24 @@ pub fn lu_in_place_with<'out, I: Index, T: ComplexField, B: Backend<T>>(
 		perm_inv.len() == m,
 		m <= I::Signed::MAX.zx(),
 	));
-	let req = lu_in_place_scratch_with(
+	let req = LuPlan::new_with::<T, B>(
 		backend,
 		m,
 		n,
 		a.col_stride(),
 		par.shape(),
 		params,
-	);
+	)
+	.scratch();
+	// the bound holds what the recursion lays out (#83); the walk is the old query
+	debug_assert!(req.holds(&lu_in_place_scratch_walk::<T, B>(
+		backend,
+		m,
+		n,
+		a.col_stride(),
+		par.shape(),
+		params,
+	)));
 	let width = par.degree().max(1);
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));

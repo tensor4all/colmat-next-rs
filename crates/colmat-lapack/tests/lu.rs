@@ -29,6 +29,10 @@ macro_rules! on {
 				lu_common::rejects_its_wrong_inputs::<$T, _>(&GenericBackend);
 			}
 			#[test]
+			fn scratch_bound_holds_the_walk() {
+				lu_common::scratch_bound_holds_the_walk::<$T, _>(&GenericBackend);
+			}
+			#[test]
 			fn scratch_is_a_function_of_its_inputs() {
 				lu_common::scratch_is_a_function_of_its_inputs::<$T, _>(&GenericBackend);
 			}

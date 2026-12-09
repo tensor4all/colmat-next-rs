@@ -527,8 +527,8 @@ fn plan_shapes<T: TestScalar>() -> Vec<(usize, usize, usize)> {
 /// same bits for every plan shape, at `Par::Seq` and on teams of 2 to 8, through both entries
 /// (`run` with the packing memory from the stack, `run_alloc` with the kernels' own), for the
 /// native provider and for the generic one. The plan's width is the width `main` decided at run
-/// time from the `Par`, and its scratch is never larger than `main`'s, which covered every
-/// width.
+/// time from the `Par`, and each participant's slot of its scratch, a bound on the whole product
+/// (#83), holds the request of every tile shape of the plan's grid, which `main` sized exactly.
 ///
 /// The full sweep (`heavy_planned_product_is_mains_*`, every plan shape at widths 1 to 8) runs
 /// nightly: on the 4-vCPU `ubuntu-latest` runner it took most of the test job's five minutes,
@@ -571,21 +571,50 @@ fn planned_product_is_mains<T: TestScalar>(
 					let w = if nrow * ncol == 1 { 1 } else { mains };
 					assert_eq!(plan.width(), w, "{ctx}");
 				}
-				// the stack a run takes: `per_member` at the participants that run a tile
+				// the stack a run takes: `per_member` at the participants that run a tile, each
+				// slot the plan's bound, which holds every tile's own request
 				let members = T::BACKEND.gemm_estimate(&plan).width;
 				let ours = T::BACKEND
 					.gemm_scratch(&plan, members)
 					.caller_backed(members);
+				// main's stack, for its run below
 				let theirs = main_path::native_scratch::<T>(m, n, k, shape);
-				// main's request counted in the same unit: a region rounds to 64 bytes and holds
-				// the alignment beyond 64 (`region_bytes`)
-				let theirs_bytes = colmat_base::workspace::region_bytes(theirs);
-				assert!(
-					ours.size_bytes() <= theirs_bytes,
-					"{ctx}: scratch {} > main's {} (as a region)",
-					ours.size_bytes(),
-					theirs_bytes
+				let slot = colmat_base::workspace::region_bytes(
+					T::BACKEND.gemm_scratch(&plan, members).per_member,
 				);
+				let ((rh, cw), (nrow, ncol)) = (plan.tile(), plan.grid());
+				let tile_req = |r: usize, c: usize| -> StackReq {
+					match plan.path() {
+						#[cfg(all(target_arch = "x86_64", feature = "std"))]
+						GemmPath::X86Avx2 | GemmPath::X86Avx512 => super::x86_req(
+							T::DTYPE,
+							super::x86_instr(plan.path()).unwrap(),
+							r,
+							c,
+							k,
+						),
+						GemmPath::T4aGemm => gemm::gemm_scratch::<T>(
+							r,
+							c,
+							k,
+							gemm::Parallelism::None,
+						),
+						_ => StackReq::EMPTY,
+					}
+				};
+				for (r, c) in [
+					(rh, cw),
+					(m - (nrow - 1) * rh, cw),
+					(rh, n - (ncol - 1) * cw),
+					(m - (nrow - 1) * rh, n - (ncol - 1) * cw),
+				] {
+					let tile =
+						colmat_base::workspace::region_bytes(tile_req(r, c));
+					assert!(
+						slot >= tile,
+						"{ctx}: a slot of {slot} bytes does not hold the {r}x{c} tile's {tile}"
+					);
+				}
 				for stacked in [false, true] {
 					let mut planned = d.clone();
 					let mut mains = d.clone();

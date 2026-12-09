@@ -20,15 +20,20 @@ use colmat_base::{Par, ParShape};
 use colmat_traits::ComplexField;
 use dyn_stack::{MemStack, StackReq};
 
-/// A product's split over a team: the call and the parallelism it was made for, its serial
-/// time, the team width, and the tile grid. One tile and width 1 on one thread.
+/// A product's split over a team: the call and the parallelism it was made for, the serial
+/// nanoseconds per multiply-add, the team width, and the tile grid. One tile and width 1 on one
+/// thread.
+///
+/// The serial time is computed when asked for ([`TilePlan::serial`]), not with the plan: a
+/// driver that only sizes or runs a plan on one thread does not pay for it (#83).
 ///
 /// A backend embeds it in its plan, and runs the plan with [`split_product`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TilePlan {
 	call: GemmCall,
 	par: ParShape,
-	serial: core::time::Duration,
+	/// `ns_per_mac`, as its bits: the plan stays `Eq`
+	ns_per_mac: u64,
 	width: usize,
 	tile: (usize, usize),
 	grid: (usize, usize),
@@ -37,12 +42,12 @@ pub struct TilePlan {
 impl TilePlan {
 	/// The plan of a product that runs on one thread whatever `par` is, at `ns_per_mac`
 	/// serial nanoseconds per multiply-add.
+	#[inline]
 	pub fn single(call: GemmCall, par: ParShape, ns_per_mac: f64) -> Self {
-		let macs = call.m.saturating_mul(call.n).saturating_mul(call.k);
 		Self {
 			call,
 			par,
-			serial: colmat_base::utils::cost::serial_time(macs, ns_per_mac),
+			ns_per_mac: ns_per_mac.to_bits(),
 			width: 1,
 			tile: (call.m, call.n),
 			grid: (1, 1),
@@ -53,7 +58,10 @@ impl TilePlan {
 	/// (`ns_per_mac` per multiply-add) pays for on `par`, and the tile grid at that width.
 	pub fn split(call: GemmCall, par: ParShape, ns_per_mac: f64) -> Self {
 		let mut plan = Self::single(call, par, ns_per_mac);
-		let width = split_width(par, plan.serial);
+		if par.degree() < 2 {
+			return plan;
+		}
+		let width = split_width(par, plan.serial());
 		let (rh, cw, nrow, ncol) = split_tiles(call.m, call.n, width);
 		plan.width = if nrow * ncol == 1 { 1 } else { width };
 		plan.tile = (rh, cw);
@@ -76,7 +84,11 @@ impl TilePlan {
 	/// The product's time on one thread.
 	#[inline]
 	pub fn serial(&self) -> core::time::Duration {
-		self.serial
+		let GemmCall { m, n, k, .. } = self.call;
+		colmat_base::utils::cost::serial_time(
+			m.saturating_mul(n).saturating_mul(k),
+			f64::from_bits(self.ns_per_mac),
+		)
 	}
 
 	/// The team width the product runs at: 1 on one thread.
@@ -118,7 +130,7 @@ impl TilePlan {
 	/// the width.
 	#[inline]
 	pub fn estimate(&self) -> Estimate {
-		Estimate::new(self.serial, self.members())
+		Estimate::new(self.serial(), self.members())
 	}
 
 	/// Panics, before anything is written, when the views are not of the plan's call or `par`

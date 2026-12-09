@@ -451,3 +451,38 @@ pub fn rejects_a_row_major_matrix<T: Scalar, B: Backend<T>>(backend: &B) {
 		}
 	}
 }
+
+/// `Seq` and teams of a few widths, with the host's dispatch costs.
+fn bound_pars() -> Vec<ParShape> {
+	#[allow(unused_mut)]
+	let mut out = vec![ParShape::Seq];
+	#[cfg(feature = "threadteam")]
+	for w in [2, 3, 4, 8] {
+		out.push(ParShape::team(w));
+	}
+	out
+}
+
+/// The plan's scratch, a bound computed without walking the recursion (#83), holds the
+/// scratch a walk of the whole recursion finds, class by class, over orders that cross the
+/// leaf and block widths and over column strides that do and do not alias L1 sets.
+pub fn scratch_bound_holds_the_walk<T: Scalar, B: Backend<T>>(backend: &B) {
+	use colmat_lapack::cholesky::{LltPlan, llt_in_place_scratch_walk};
+	for par in bound_pars() {
+		for n in [
+			0usize, 1, 8, 16, 31, 32, 33, 64, 65, 100, 128, 129, 200, 256, 300,
+			513,
+		] {
+			for cs in [n.max(1), n + 3, 1024 * n.div_ceil(1024).max(1)] {
+				let cs = cs as isize;
+				let bound = LltPlan::new::<T, B>(backend, n, cs, par).scratch();
+				let walk =
+					llt_in_place_scratch_walk::<T, B>(backend, n, cs, par);
+				assert!(
+					bound.holds(&walk),
+					"llt {n} (cs {cs}) on {par:?}: {bound:?} does not hold {walk:?}"
+				);
+			}
+		}
+	}
+}

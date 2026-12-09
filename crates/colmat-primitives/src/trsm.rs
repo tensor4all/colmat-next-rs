@@ -61,7 +61,9 @@
 
 use crate::backend::{Backend, Estimate, TrsmCall};
 use crate::mat::{AsMatMut, AsMatRef, MatMut, MatRef};
-use crate::matmul::{matmul_scratch, matmul_with_scratch};
+use crate::matmul::{
+	matmul_scratch, matmul_scratch_bound, matmul_with_scratch,
+};
 use crate::{Accum, Conj, Par, ParShape, Shape};
 use colmat_base::workspace::{ScratchReq, carve, region_bytes, take_region};
 use colmat_base::{unzip, zip};
@@ -276,7 +278,9 @@ pub struct SolvePlan {
 	call: TrsmCall,
 	par: ParShape,
 	stage: bool,
-	serial: core::time::Duration,
+	/// serial nanoseconds per multiply-add, as bits (the plan stays `Eq`): the serial time is
+	/// computed when asked for (#83)
+	ns_per_mac: u64,
 	width: usize,
 }
 
@@ -289,15 +293,11 @@ impl SolvePlan {
 		ns_per_mac: f64,
 		stage: bool,
 	) -> Self {
-		let serial = colmat_base::utils::cost::serial_time(
-			solve_macs(call.n, call.k),
-			ns_per_mac,
-		);
 		Self {
 			call,
 			par,
 			stage,
-			serial,
+			ns_per_mac: ns_per_mac.to_bits(),
 			width: widest::<T>(par, call.n, call.k, usize::MAX),
 		}
 	}
@@ -323,7 +323,11 @@ impl SolvePlan {
 	/// The serial time and the width.
 	#[inline]
 	pub fn estimate(&self) -> Estimate {
-		Estimate::new(self.serial, self.width)
+		let serial = colmat_base::utils::cost::serial_time(
+			solve_macs(self.call.n, self.call.k),
+			f64::from_bits(self.ns_per_mac),
+		);
+		Estimate::new(serial, self.width)
 	}
 
 	/// Panics, before anything is written, when the views are not of the plan's call or `par`
@@ -409,7 +413,187 @@ struct Sizer<'a, B> {
 /// The scratch of [`run_solve`] under `plan`, on `backend`, in three classes: every staging
 /// buffer and the parts of the parts that run side by side as `shared`, the products' own
 /// classes as they are (#79). The run takes it at the plan's width.
+///
+/// An upper bound, monotone in the call's `n` and `k` (for given strides), computed without
+/// walking the recursion (#83):
+///
+/// - every product of the recursion is at most `n x k x n` (rows of the solve, its right-hand
+///   sides, the depth of a triangle block), so one bound on all of them
+///   ([`matmul_scratch_bound`]) stands for each;
+/// - a path of the recursion stages at most one copy, of at most `min(n, SMALL)` rows (plus the
+///   padding of `stage::staged_stride`) by `min(k, CHUNK)` columns, and only when the plan
+///   stages and the rows are contiguous;
+/// - on a team, the column splits (the joins, and the flat split's parts) come only once the
+///   rows are at most `SMALL`, and are laid out by the team's width and halved column counts
+///   (`split_bound`): O(log width) plans.
 pub fn solve_scratch<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &SolvePlan,
+) -> ScratchReq {
+	let TrsmCall {
+		n,
+		k,
+		rhs_row_stride,
+		..
+	} = plan.call;
+	if n == 0 || k == 0 {
+		return ScratchReq::EMPTY;
+	}
+	let stage = plan.stage && rhs_row_stride == 1;
+	// columns are split only once the rows are at most `SMALL`: above, the row recursion's
+	// products take every column
+	let top = if n > SMALL || k <= CHUNK {
+		path_bound::<T, B>(backend, n, k, plan.par, stage)
+	} else {
+		ScratchReq::EMPTY
+	};
+	if k <= CHUNK {
+		return top;
+	}
+	let rows = Ord::min(n, SMALL);
+	top.or(split_bound::<T, B>(backend, rows, k, plan.par, stage))
+}
+
+/// One path of the recursion down an `n x k` solve: a staged copy, when the plan stages, and
+/// the products under it, each at most `n x k x n`, on `par` or narrower.
+fn path_bound<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	n: usize,
+	k: usize,
+	par: ParShape,
+	stage: bool,
+) -> ScratchReq {
+	let staging = if stage && n >= stage::MIN_ROWS {
+		let pad = 64usize.div_ceil(core::mem::size_of::<T>().max(1));
+		ScratchReq::shared(StackReq::new::<T>(
+			(Ord::min(n, SMALL) + pad) * Ord::min(k, CHUNK),
+		))
+	} else {
+		ScratchReq::EMPTY
+	};
+	let mut product = matmul_scratch_bound(backend, n, k, n, par);
+	if par.degree() >= 2 {
+		product =
+			product.or(matmul_scratch_bound(backend, n, k, n, ParShape::Seq));
+	}
+	staging.and(product)
+}
+
+/// The scratch of the column splits of an `n x k` solve (`n` at most `SMALL`, `k` above
+/// `CHUNK`) on `par`. Every path under the splits is at most `n x CHUNK`: a node of more columns
+/// splits them (one half after the other on one thread, by a join or by the flat split on a
+/// team). So one path's request `X` stands for each, and the splits change only how many
+/// regions sit side by side: the `shared` and `per_domain` bytes of a region of `d`
+/// participants ([`SplitBytes`]) by the degree recursion of [`split_bytes`], `per_member` that of
+/// `X`. The bound is laid out caller-backed on the degree: what the walk puts in `shared` for a
+/// join's first half (its participants' slots) is in `per_member` here, so a backend's large
+/// per-tile scratch is not counted once more for the front of a join (#72).
+fn split_bound<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	n: usize,
+	k: usize,
+	par: ParShape,
+	stage: bool,
+) -> ScratchReq {
+	let path = path_bound::<T, B>(backend, n, CHUNK, par, stage);
+	let degree = par.degree();
+	if degree < 2 {
+		return path;
+	}
+	let leaf = SplitBytes {
+		shared: region_bytes(path.shared),
+		domain: region_bytes(path.per_domain),
+	};
+	let max_parts = k.div_ceil(CHUNK);
+	let mut memo = DegreeMemo {
+		len: 0,
+		keys: [0; 64],
+		vals: [SplitBytes::default(); 64],
+	};
+	let bytes = split_bytes(leaf, max_parts, degree, &mut memo);
+	let class = |b: usize| {
+		if b == 0 {
+			StackReq::EMPTY
+		} else {
+			StackReq::new::<u8>(b)
+		}
+	};
+	ScratchReq::new(class(bytes.shared), class(bytes.domain), path.per_member)
+}
+
+/// The `shared` and `per_domain` bytes of a region under the column splits.
+#[derive(Copy, Clone, Default)]
+struct SplitBytes {
+	shared: usize,
+	domain: usize,
+}
+
+impl SplitBytes {
+	fn max(self, other: Self) -> Self {
+		Self {
+			shared: Ord::max(self.shared, other.shared),
+			domain: Ord::max(self.domain, other.domain),
+		}
+	}
+}
+
+/// The degrees [`split_bytes`] has sized: a degree recurs along many split paths.
+struct DegreeMemo {
+	len: usize,
+	keys: [usize; 64],
+	vals: [SplitBytes; 64],
+}
+
+/// The bytes of a region of `degree` participants under the column splits, every path taking
+/// `leaf` bytes and a slot per participant: one path; a join, the first half's region (on
+/// `a = degree - degree / 2` participants) in front of the second's; or the flat split into `parts` parts
+/// (up to `min(degree, max_parts)`) of at most `ceil(degree / parts)` participants, `parts`
+/// times a part's bytes (`flat_scratch`). Non-decreasing in `degree` and `max_parts`, by
+/// induction: each option is, and a larger value only adds options.
+fn split_bytes(
+	leaf: SplitBytes,
+	max_parts: usize,
+	degree: usize,
+	memo: &mut DegreeMemo,
+) -> SplitBytes {
+	if degree < 2 || max_parts < 2 {
+		return leaf;
+	}
+	if let Some(i) = memo.keys[..memo.len].iter().position(|&d| d == degree) {
+		return memo.vals[i];
+	}
+	let (a, b) = (degree - degree / 2, degree / 2);
+	let first = split_bytes(leaf, max_parts, a, memo);
+	let second = split_bytes(leaf, max_parts, b, memo);
+	// the halves side by side on `a + b = degree` participants: their `shared` and
+	// `per_domain` bytes in front, each participant's product slot in `per_member`
+	let mut out = leaf.max(SplitBytes {
+		shared: first
+			.shared
+			.saturating_add(first.domain)
+			.saturating_add(second.shared),
+		domain: second.domain,
+	});
+	for parts in 2..=Ord::min(degree, max_parts) {
+		let part = split_bytes(leaf, max_parts, degree.div_ceil(parts), memo);
+		out = out.max(SplitBytes {
+			shared: part.shared.saturating_mul(parts),
+			domain: part.domain.saturating_mul(parts),
+		});
+	}
+	if memo.len < memo.keys.len() {
+		memo.keys[memo.len] = degree;
+		memo.vals[memo.len] = out;
+		memo.len += 1;
+	}
+	out
+}
+
+/// The exact scratch of [`run_solve`] under `plan`, by a walk of the recursion: what
+/// [`solve_scratch`] was before #83, kept as the reference its bound is tested against.
+/// Not part of the interface: the tests of this and the dependent crates compare with it.
+#[doc(hidden)]
+pub fn solve_scratch_walk<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &SolvePlan,
 ) -> ScratchReq {

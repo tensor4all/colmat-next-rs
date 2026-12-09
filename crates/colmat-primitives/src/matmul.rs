@@ -94,6 +94,45 @@ pub(crate) fn matmul_needs<T: ComplexField, B: Backend<T>>(
 	)
 }
 
+/// An upper bound on [`matmul_scratch`] of every product of at most `m x n x k` on `par` or on a
+/// narrower `Par` (a sub-team of its team, or `Par::Seq`), class by class: what a recursion or a
+/// driver that runs many products of at most that shape sizes its stack by, without building a
+/// plan for each (#83).
+///
+/// It is the backend's [`Backend::gemm_scratch`] of the `m x n x k` plan on `par`, which the
+/// backend contract makes monotone in the shape and no larger on a narrower `Par`, and, on a
+/// team and a depth of at least `DEPTH_SPLIT_MIN_DEPTH`, the partial sums of a column-major
+/// matrix-vector product whose depth the team splits (`max(m, n)` rows, one column per
+/// participant), whether or not the shape takes that split.
+/// Monotone in `m`, `n` and `k`. O(1): one plan.
+pub fn matmul_scratch_bound<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	m: usize,
+	n: usize,
+	k: usize,
+	par: ParShape,
+) -> ScratchReq {
+	if m == 0 || n == 0 || k == 0 {
+		return ScratchReq::EMPTY;
+	}
+	let plan = backend.gemm_plan(GemmCall::new(m, n, k), par);
+	let degree = par.degree();
+	let width = if degree < 2 {
+		1
+	} else {
+		backend.gemm_estimate(&plan).width
+	};
+	let partials = if degree < 2 || k < generic::DEPTH_SPLIT_MIN_DEPTH {
+		StackReq::EMPTY
+	} else {
+		crate::workspace::temp_mat_scratch::<T>(
+			Ord::max(m, n),
+			Ord::min(degree, k),
+		)
+	};
+	ScratchReq::shared(partials).or(backend.gemm_scratch(&plan, width))
+}
+
 /// The scratch of the driver itself, without the backend's: the partial sums of a column-major
 /// matrix-vector product whose depth a team splits. What the allocating entries allocate, since
 /// their backend finds its own memory ([`Backend::gemm_run_alloc`]).

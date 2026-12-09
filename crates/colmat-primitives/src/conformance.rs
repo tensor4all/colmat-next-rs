@@ -150,6 +150,7 @@
 
 mod gemmt;
 mod lu;
+mod monotone;
 mod potrf;
 // the check runs on teams, so it exists with them only
 #[cfg(feature = "threadteam")]
@@ -158,6 +159,7 @@ mod swap;
 mod trsm;
 pub use gemmt::*;
 pub use lu::*;
+pub use monotone::*;
 pub use potrf::*;
 #[cfg(feature = "threadteam")]
 pub use scratch::*;
@@ -958,6 +960,10 @@ macro_rules! backend_conformance_tests {
 					$crate::conformance::gemm_matches_the_reference::<Scalar, _>(&$backend);
 				}
 				#[test]
+				fn scratch_is_monotone() {
+					$crate::conformance::scratch_is_monotone::<Scalar, _>(&$backend);
+				}
+				#[test]
 				fn gemm_plan_is_a_function_of_its_inputs() {
 					$crate::conformance::gemm_plan_is_a_function_of_its_inputs::<Scalar, _>(
 						&$backend,
@@ -1197,6 +1203,10 @@ macro_rules! backend_conformance_tests {
 				#[test]
 				fn gemm_matches_the_reference() {
 					$crate::conformance::gemm_matches_the_reference::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn scratch_is_monotone() {
+					$crate::conformance::scratch_is_monotone::<Scalar, _>(&$backend);
 				}
 				#[test]
 				fn gemm_plan_is_a_function_of_its_inputs() {
