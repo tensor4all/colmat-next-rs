@@ -772,7 +772,7 @@ dependencies = [
 [[package]]
 name = "t4a-gemm"
 version = "0.20.1"
-source = "git+https://github.com/tensor4all/t4a-gemm?rev=03e5a9d1d18c4713cf9a243b8f27544480c88007#03e5a9d1d18c4713cf9a243b8f27544480c88007"
+source = "git+https://github.com/tensor4all/t4a-gemm?rev=39c8a8e7b32981baf820dd5ba50d24aa4448bf45#39c8a8e7b32981baf820dd5ba50d24aa4448bf45"
 dependencies = [
  "dyn-stack",
  "num-complex",
@@ -791,7 +791,7 @@ dependencies = [
 [[package]]
 name = "t4a-gemm-c32"
 version = "0.20.1"
-source = "git+https://github.com/tensor4all/t4a-gemm?rev=03e5a9d1d18c4713cf9a243b8f27544480c88007#03e5a9d1d18c4713cf9a243b8f27544480c88007"
+source = "git+https://github.com/tensor4all/t4a-gemm?rev=39c8a8e7b32981baf820dd5ba50d24aa4448bf45#39c8a8e7b32981baf820dd5ba50d24aa4448bf45"
 dependencies = [
  "dyn-stack",
  "num-complex",
@@ -805,7 +805,7 @@ dependencies = [
 [[package]]
 name = "t4a-gemm-c64"
 version = "0.20.1"
-source = "git+https://github.com/tensor4all/t4a-gemm?rev=03e5a9d1d18c4713cf9a243b8f27544480c88007#03e5a9d1d18c4713cf9a243b8f27544480c88007"
+source = "git+https://github.com/tensor4all/t4a-gemm?rev=39c8a8e7b32981baf820dd5ba50d24aa4448bf45#39c8a8e7b32981baf820dd5ba50d24aa4448bf45"
 dependencies = [
  "dyn-stack",
  "num-complex",
@@ -819,7 +819,7 @@ dependencies = [
 [[package]]
 name = "t4a-gemm-common"
 version = "0.20.4"
-source = "git+https://github.com/tensor4all/t4a-gemm?rev=03e5a9d1d18c4713cf9a243b8f27544480c88007#03e5a9d1d18c4713cf9a243b8f27544480c88007"
+source = "git+https://github.com/tensor4all/t4a-gemm?rev=39c8a8e7b32981baf820dd5ba50d24aa4448bf45#39c8a8e7b32981baf820dd5ba50d24aa4448bf45"
 dependencies = [
  "bytemuck",
  "dyn-stack",
@@ -838,7 +838,7 @@ dependencies = [
 [[package]]
 name = "t4a-gemm-f16"
 version = "0.20.1"
-source = "git+https://github.com/tensor4all/t4a-gemm?rev=03e5a9d1d18c4713cf9a243b8f27544480c88007#03e5a9d1d18c4713cf9a243b8f27544480c88007"
+source = "git+https://github.com/tensor4all/t4a-gemm?rev=39c8a8e7b32981baf820dd5ba50d24aa4448bf45#39c8a8e7b32981baf820dd5ba50d24aa4448bf45"
 dependencies = [
  "dyn-stack",
  "half",
@@ -854,7 +854,7 @@ dependencies = [
 [[package]]
 name = "t4a-gemm-f32"
 version = "0.20.1"
-source = "git+https://github.com/tensor4all/t4a-gemm?rev=03e5a9d1d18c4713cf9a243b8f27544480c88007#03e5a9d1d18c4713cf9a243b8f27544480c88007"
+source = "git+https://github.com/tensor4all/t4a-gemm?rev=39c8a8e7b32981baf820dd5ba50d24aa4448bf45#39c8a8e7b32981baf820dd5ba50d24aa4448bf45"
 dependencies = [
  "dyn-stack",
  "num-complex",
@@ -868,7 +868,7 @@ dependencies = [
 [[package]]
 name = "t4a-gemm-f64"
 version = "0.20.1"
-source = "git+https://github.com/tensor4all/t4a-gemm?rev=03e5a9d1d18c4713cf9a243b8f27544480c88007#03e5a9d1d18c4713cf9a243b8f27544480c88007"
+source = "git+https://github.com/tensor4all/t4a-gemm?rev=39c8a8e7b32981baf820dd5ba50d24aa4448bf45#39c8a8e7b32981baf820dd5ba50d24aa4448bf45"
 dependencies = [
  "dyn-stack",
  "num-complex",
