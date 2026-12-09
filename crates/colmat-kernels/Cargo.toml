@@ -25,8 +25,6 @@ t4a-private-gemm-x86 = { workspace = true, optional = true }
 [dev-dependencies]
 colmat-base = { path = "../colmat-base", default-features = false, features = ["test-support"] }
 colmat-primitives = { path = "../colmat-primitives", default-features = false, features = ["conformance"] }
-# the dispatch costs of the team shapes of `tests/scratch_bound.rs`
-threadteam.workspace = true
 
 [features]
 default = ["std", "threadteam", "apple-sme"]

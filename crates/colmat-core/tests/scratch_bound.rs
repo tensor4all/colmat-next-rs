@@ -7,6 +7,9 @@
 //! On a team the walk is not the reference: it puts a join's first half, slots included, in
 //! `shared` and then counts a slot per participant again, where the bound lays the slots out in
 //! `per_member` once (#72).
+//!
+//! Here rather than in `colmat-kernels`, which may not depend on a thread pool, even for its
+//! tests (CI's `deny` job).
 // the team shapes and the runs on teams need threadteam
 #![cfg(feature = "threadteam")]
 
