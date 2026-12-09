@@ -7,6 +7,8 @@
 //! On a team the walk is not the reference: it puts a join's first half, slots included, in
 //! `shared` and then counts a slot per participant again, where the bound lays the slots out in
 //! `per_member` once (#72).
+// the team shapes and the runs on teams need threadteam
+#![cfg(feature = "threadteam")]
 
 use colmat_base::ParShape;
 use colmat_base::workspace::ScratchReq;

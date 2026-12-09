@@ -31,9 +31,9 @@
 //!
 //! The recursion, where it runs side by side, the width of each part and where it stages depend
 //! on the call (its order, its right-hand sides and their strides) and the `ParShape` only, so
-//! the plan's scratch is known before the run: the scratch of every product of the recursion and
-//! every staging buffer, with the parts that run side by side each taking their own part of the
-//! stack.
+//! the plan's scratch is known before the run: a bound on the scratch of every product of the
+//! recursion and every staging buffer, with the parts that run side by side each taking their own
+//! part of the stack, computed without walking the recursion ([`solve_scratch`], #83).
 //!
 //! # Provenance
 //!
@@ -268,7 +268,8 @@ fn halves(par: ParShape) -> (ParShape, ParShape) {
 }
 
 /// The plan of the recursion ([`run_solve`]): the call and the parallelism it was made for,
-/// whether it stages, the serial time of the solve, and its width (the widest width at which
+/// whether it stages, the serial nanoseconds per multiply-add (the serial time of the solve is
+/// computed when asked for), and its width (the widest width at which
 /// the solve's work pays for one section, 1 on one thread).
 ///
 /// [`GenericBackend`](crate::GenericBackend)'s plan of the triangular solve, and what another

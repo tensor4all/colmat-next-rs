@@ -20,14 +20,11 @@ fn covers(big: ScratchReq, small: ScratchReq) -> bool {
 /// The shapes from the widest down: teams of 8, 5, 4, 3 and 2 with the host's dispatch costs,
 /// and `Seq`, each the narrowing of the one before.
 fn pars() -> Vec<ParShape> {
-	#[allow(unused_mut)]
-	let mut out = Vec::new();
 	#[cfg(feature = "threadteam")]
-	for w in [8, 5, 4, 3, 2] {
-		out.push(ParShape::team(w));
-	}
-	out.push(ParShape::Seq);
-	out
+	let teams = [8, 5, 4, 3, 2].into_iter().map(ParShape::team);
+	#[cfg(not(feature = "threadteam"))]
+	let teams = core::iter::empty();
+	teams.chain([ParShape::Seq]).collect()
 }
 
 /// Sizes that cross the boundaries of the backends of this repository: the `nano-gemm` range,

@@ -21,9 +21,10 @@
 //! the matrix product, and its triangle added to `dst`.
 //!
 //! The shape of the recursion, where it runs side by side and the width of each part depend on
-//! the call and the `ParShape` only, so the plan's scratch is known before the run: it is the
-//! scratch of every matrix product the recursion runs, with the products that run side by side
-//! each taking its own part of the stack. On a team of width `w` the first half of a join runs
+//! the call and the `ParShape` only, so the plan's scratch is known before the run: it is a bound
+//! on the scratch of every matrix product the recursion runs, with the products that run side by
+//! side each taking its own part of the stack, computed without walking the recursion
+//! ([`recursive_scratch`], #83). On a team of width `w` the first half of a join runs
 //! on `w - w/2` participants and the second on `w/2`, as `join_raw` splits.
 //!
 //! # Provenance
@@ -89,7 +90,8 @@ impl Triangle {
 const BASE: usize = 16;
 
 /// The plan of the recursion ([`run_recursive`]): the call and the parallelism it was made for,
-/// the serial time of the triangle, and the width it runs at (the `ParShape`'s degree when the
+/// the serial nanoseconds per multiply-add (the serial time of the triangle is computed when
+/// asked for), and the width it runs at (the `ParShape`'s degree when the
 /// first join pays, 1 otherwise).
 ///
 /// [`GenericBackend`](crate::GenericBackend)'s plan of the triangular-output product, and what
