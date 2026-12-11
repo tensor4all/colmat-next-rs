@@ -152,6 +152,12 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `colmat-primitives` (#83, step 3 option (a)): `matmul_with_scratch` builds the GEMM plan once.
+  It sizes the stack check from that plan and runs the same plan; before, the check and the run
+  each built their own. The result and the scratch it asks for are unchanged. Measured on an
+  Apple M1 Pro on one thread with colmat-benchmark's `driver-bench`: the LLT and LU drivers
+  (which call it for every nested product) take 2–4 % less time for `f64` at orders 48 to 256.
+  This is not enough to reach #83's ±5 % against colmat-rs at those orders.
 - `colmat-primitives` (#90; #79 item 6; the follow-up of #89): the Cholesky leaf initialises
   nothing it does not read. The staged path no longer sets the strictly upper part of each
   batch's diagonal block to zero: since #89 the kernel neither reads nor writes it. The pivots'
