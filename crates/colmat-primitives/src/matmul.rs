@@ -85,9 +85,21 @@ pub(crate) fn matmul_needs<T: ComplexField, B: Backend<T>>(
 	// vector, a rank-one product whose `dst` is neither column- nor row-major), and the query
 	// does not see the layout.
 	let plan = backend.gemm_plan(GemmCall::new(m, n, k), par);
-	let width = backend.gemm_estimate(&plan).width;
+	plan_needs(backend, &plan, m, n, k, par)
+}
+
+/// [`matmul_needs`] from a plan already built for the non-empty `m x n x k` product on `par`.
+fn plan_needs<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &B::GemmPlan,
+	m: usize,
+	n: usize,
+	k: usize,
+	par: ParShape,
+) -> (ScratchReq, usize) {
+	let width = backend.gemm_estimate(plan).width;
 	// the participants are one domain on the caller-backed route (spec §6.3)
-	let general = backend.gemm_scratch(&plan, width);
+	let general = backend.gemm_scratch(plan, width);
 	(
 		ScratchReq::shared(driver_scratch::<T>(m, n, k, par)).or(general),
 		width,
@@ -171,9 +183,10 @@ fn driver_scratch<T: ComplexField>(
 /// # Allocation
 ///
 /// Nothing is allocated, from the first call on, on any path, if the backend keeps its contract:
-/// the packed products of `colmat-kernels` take their packing memory from `stack` too (#34). The entry computes
-/// [`matmul_scratch`] once, to check `stack`; a packed product on a team then sizes one part of
-/// `stack` per tile for the width it runs at.
+/// the packed products of `colmat-kernels` take their packing memory from `stack` too (#34). The
+/// entry builds its plan once, computes [`matmul_scratch`] from it to check `stack` and runs the
+/// same plan; a packed product on a team then sizes one part of `stack` per tile for the width it
+/// runs at.
 ///
 /// **On x86-64 the request does not shrink with the shape.** `t4a-private-gemm-x86` asks for
 /// its L3-sized packing buffers whatever the shape, so on `NativeBackend` [`matmul_scratch`]
@@ -251,7 +264,14 @@ pub fn matmul_with_scratch<
 		lhs.ncols().unbound(),
 	);
 	// the call takes the scratch at its plan's width, at most the degree of `par`
-	let (req, width) = matmul_needs(backend, m, n, k, par.shape());
+	// One plan for the check and the run (#83): the general product's, which every non-empty
+	// shape may reach (see `matmul_needs`).
+	let plan = (m != 0 && n != 0 && k != 0)
+		.then(|| backend.gemm_plan(GemmCall::new(m, n, k), par.shape()));
+	let (req, width) = match &plan {
+		Some(plan) => plan_needs(backend, plan, m, n, k, par.shape()),
+		None => (ScratchReq::EMPTY, 1),
+	};
 	let bytes = req.caller_backed_bytes(width);
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	let (region, _) = take_region(stack, bytes);
@@ -268,6 +288,7 @@ pub fn matmul_with_scratch<
 		par,
 		stack,
 		Packing::Stack,
+		plan.as_ref(),
 	);
 }
 
@@ -348,6 +369,7 @@ pub fn matmul_with_conj<
 		par,
 		stack,
 		Packing::Provider,
+		None,
 	);
 }
 
@@ -418,7 +440,9 @@ enum Packing {
 	Provider,
 }
 
-/// The driver: shapes agree and `stack` holds what `packing` says.
+/// The driver: shapes agree and `stack` holds what `packing` says. `planned` is the plan of the
+/// `m x n x k` product on `par.shape()` when the caller built it already, so that it is not built
+/// twice.
 #[allow(clippy::too_many_arguments)]
 fn matmul_imp<T: ComplexField, B: Backend<T>>(
 	backend: &B,
@@ -432,6 +456,7 @@ fn matmul_imp<T: ComplexField, B: Backend<T>>(
 	par: Par,
 	stack: &mut MemStack,
 	packing: Packing,
+	planned: Option<&B::GemmPlan>,
 ) {
 	let mut dst = dst;
 	let (m, n) = dst.shape();
@@ -534,7 +559,10 @@ fn matmul_imp<T: ComplexField, B: Backend<T>>(
 		}
 	}
 	// planned for the shape of the `Par` the call was given, as `matmul_scratch` was
-	let plan = backend.gemm_plan(GemmCall::new(m, n, k), par.shape());
+	let plan = match planned {
+		Some(plan) => *plan,
+		None => backend.gemm_plan(GemmCall::new(m, n, k), par.shape()),
+	};
 	match packing {
 		Packing::Stack => backend.gemm_run(
 			&plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
