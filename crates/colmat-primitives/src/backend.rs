@@ -407,6 +407,37 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		)
 	}
 
+	/// [`Backend::gemm_run`] for a caller that has already checked that `stack` holds the
+	/// caller-backed [`Backend::gemm_scratch`] of `plan` at its width, or a bound on it: a
+	/// driver whose public entry checked its plan's bound, or a recursion whose entry checked
+	/// its own (#83, proposed in this trial). It is public API for driver authors.
+	///
+	/// A backend may then skip its own stack check. A short stack must still panic, but it may
+	/// do so after parts of `dst` are written. The result is that of [`Backend::gemm_run`] bit
+	/// for bit. The default calls [`Backend::gemm_run`], check included.
+	///
+	/// # Panics
+	///
+	/// As [`Backend::gemm_run`], except that a short stack may panic after `dst` is written.
+	#[allow(clippy::too_many_arguments)]
+	fn gemm_run_prechecked(
+		&self,
+		plan: &Self::GemmPlan,
+		dst: MatMut<'_, T, usize, usize>,
+		accum: Accum,
+		lhs: MatRef<'_, T, usize, usize>,
+		conj_lhs: Conj,
+		rhs: MatRef<'_, T, usize, usize>,
+		conj_rhs: Conj,
+		alpha: &T,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) {
+		self.gemm_run(
+			plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
+		)
+	}
+
 	/// The backend's choice for one triangular-output product. `Eq` as [`Backend::GemmPlan`].
 	type GemmtPlan: Copy
 		+ PartialEq
@@ -490,7 +521,8 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 
 	/// [`Backend::gemmt_run`] for a caller that has already checked that `stack` holds the
 	/// caller-backed [`Backend::gemmt_scratch`] of `plan` at its width, or a bound on it: a
-	/// driver whose public entry checked its plan's bound (#83, proposed in this trial).
+	/// driver whose public entry checked its plan's bound (#83, proposed in this trial). It is
+	/// public API for driver authors.
 	///
 	/// A backend may then skip its own stack check. A short stack must still panic, but it may
 	/// do so after parts of `dst` are written. The result is that of [`Backend::gemmt_run`] bit

@@ -345,7 +345,7 @@ pub fn matmul_prechecked<T: ComplexField, B: Backend<T>>(
 		alpha,
 		par,
 		stack,
-		Packing::Stack,
+		Packing::Prechecked,
 		plan.as_ref(),
 	);
 }
@@ -496,6 +496,9 @@ enum Packing {
 	Stack,
 	/// From the backend ([`Backend::gemm_run_alloc`]); the stack holds [`driver_scratch`].
 	Provider,
+	/// From the stack, as [`Packing::Stack`], which the caller has checked
+	/// ([`Backend::gemm_run_prechecked`], #83).
+	Prechecked,
 }
 
 /// The driver: shapes agree and `stack` holds what `packing` says. `planned` is the plan of the
@@ -627,6 +630,9 @@ fn matmul_imp<T: ComplexField, B: Backend<T>>(
 		),
 		Packing::Provider => backend.gemm_run_alloc(
 			&plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par,
+		),
+		Packing::Prechecked => backend.gemm_run_prechecked(
+			&plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
 		),
 	}
 }

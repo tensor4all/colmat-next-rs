@@ -55,10 +55,11 @@
 //! like the product, and doubled again for a complex scalar, whose products round each
 //! component.
 //!
-//! The prechecked run methods ([`Backend::gemmt_run_prechecked`],
-//! [`Backend::trsm_run_prechecked`], #83) give the bits of [`Backend::gemmt_run`] and
-//! [`Backend::trsm_run`] on a stack of exactly the plan's scratch, on `Par::Seq` and on teams
-//! ([`run_prechecked_matches_run`]).
+//! The prechecked run methods ([`Backend::gemm_run_prechecked`],
+//! [`Backend::gemmt_run_prechecked`], [`Backend::trsm_run_prechecked`], #83) give the bits of
+//! the checked methods on the same plan and a stack of exactly its scratch, on `Par::Seq` and
+//! on teams: one check per primitive ([`gemm_run_prechecked_matches_run`],
+//! [`gemmt_run_prechecked_matches_run`], [`trsm_run_prechecked_matches_run`]).
 //!
 //! For the triangular solve ([`Backend::trsm_run`], #66), the same five checks (`trsm_*`), on the
 //! four triangles (lower or upper, unit or not) through the driver and on the lower ones through
@@ -987,8 +988,16 @@ macro_rules! backend_conformance_tests {
 					);
 				}
 				#[test]
-				fn run_prechecked_matches_run() {
-					$crate::conformance::run_prechecked_matches_run::<Scalar, _>(&$backend);
+				fn gemm_run_prechecked_matches_run() {
+					$crate::conformance::gemm_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn gemmt_run_prechecked_matches_run() {
+					$crate::conformance::gemmt_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn trsm_run_prechecked_matches_run() {
+					$crate::conformance::trsm_run_prechecked_matches_run::<Scalar, _>(&$backend);
 				}
 				#[test]
 				fn trsm_matches_the_reference() {
@@ -1236,8 +1245,16 @@ macro_rules! backend_conformance_tests {
 					);
 				}
 				#[test]
-				fn run_prechecked_matches_run() {
-					$crate::conformance::run_prechecked_matches_run::<Scalar, _>(&$backend);
+				fn gemm_run_prechecked_matches_run() {
+					$crate::conformance::gemm_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn gemmt_run_prechecked_matches_run() {
+					$crate::conformance::gemmt_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn trsm_run_prechecked_matches_run() {
+					$crate::conformance::trsm_run_prechecked_matches_run::<Scalar, _>(&$backend);
 				}
 				#[test]
 				fn trsm_matches_the_reference() {

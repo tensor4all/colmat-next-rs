@@ -296,6 +296,10 @@ macro_rules! native {
 			}
 
 			/// The packed kernels' `*_with_stack` entries, with their memory from `stack`.
+			///
+			/// The stack check is the carving of the tiles' slots from the plan's stored
+			/// bound (#83): no query is repeated, so [`Backend::gemm_run_prechecked`] keeps
+			/// its default, this method.
 			fn gemm_run(
 				&self,
 				plan: &GemmPlan,
