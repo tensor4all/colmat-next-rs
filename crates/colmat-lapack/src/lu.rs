@@ -32,8 +32,8 @@
 //!      `trailing_update_width` chooses: the right half is cut into
 //!      `min(width, max(1, cols / 2))` column chunks, and each member applies the left half's
 //!      row swaps to its chunk ([`Backend::swap_rows_run`]) and solves its top rows with the unit
-//!      lower `A00` ([`trsm_with_scratch`]), both on `Par::Seq`; then `A11 ← A11 - A10·A01`
-//!      ([`matmul_with_scratch`]) on the region's team;
+//!      lower `A00` ([`trsm_prechecked`]), both on `Par::Seq`; then `A11 ← A11 - A10·A01`
+//!      ([`matmul_prechecked`]) on the region's team;
 //!   3. **the look-ahead**: on a region of at least 4 members, when the right child's first
 //!      panel (at most 64 columns) passes `lookahead_pays`, the product is split. The panel's
 //!      columns are updated first; then the leader factors the panel alone while the other
@@ -53,7 +53,7 @@
 //! the factor may round differently: the look-ahead splits one product into two, which need not
 //! round as the single one (colmat-rs states that it changes the bits on aarch64), and a
 //! product on a team may round differently from one on `Par::Seq`
-//! ([`matmul_with_scratch`], "Rounding on a team").
+//! ([`matmul_with_scratch`](colmat_primitives::matmul::matmul_with_scratch), "Rounding on a team").
 //!
 //! # The solve
 //!
@@ -110,9 +110,11 @@ use colmat_base::workspace::{ScratchReq, carve, region_bytes, take_region};
 use colmat_base::{Accum, Conj, Par, ParShape};
 use colmat_primitives::backend::{Backend, LuLeafCall, SwapRowsCall, TrsmCall};
 use colmat_primitives::matmul::{
-	matmul_scratch, matmul_scratch_bound, matmul_with_scratch,
+	matmul_prechecked, matmul_scratch, matmul_scratch_bound,
 };
-use colmat_primitives::trsm::{Triangular, trsm_scratch, trsm_with_scratch};
+use colmat_primitives::trsm::{
+	Triangular, trsm_prechecked, trsm_scratch, trsm_with_scratch,
+};
 use colmat_traits::math_utils::*;
 use colmat_traits::{ComplexField, SignedIndex};
 use core::num::NonZeroUsize;
@@ -779,7 +781,7 @@ pub fn lu_in_place_with<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	if size < n {
 		// `U[:, m..]` of a wide matrix: one unit lower solve with `L[:m, :m]`
 		let (left, right) = a.split_at_col_mut(size);
-		trsm_with_scratch(
+		trsm_prechecked(
 			backend,
 			left.rb().get(..size, ..),
 			Triangular::UnitLower,
@@ -938,7 +940,7 @@ fn swap_and_solve<T: ComplexField, B: Backend<T>>(
 	let mut chunk = chunk;
 	let b = a00.nrows();
 	swap(backend, chunk.rb_mut(), left_trans, Par::Seq, stack);
-	trsm_with_scratch(
+	trsm_prechecked(
 		backend,
 		a00,
 		Triangular::UnitLower,
@@ -995,7 +997,7 @@ fn trailing_update<T: ComplexField, B: Backend<T>>(
 	let mut a11 = a11;
 	let panel = lookahead(here.shape(), rows1, cols1, b, lu.leaf, &lu.params);
 	if panel == 0 {
-		matmul_with_scratch(
+		matmul_prechecked(
 			backend,
 			a11.rb_mut(),
 			Accum::Add,
@@ -1003,7 +1005,7 @@ fn trailing_update<T: ComplexField, B: Backend<T>>(
 			Conj::No,
 			a01,
 			Conj::No,
-			-one::<T>(),
+			&-one::<T>(),
 			here,
 			stack,
 		);
@@ -1019,7 +1021,7 @@ fn trailing_update<T: ComplexField, B: Backend<T>>(
 	}
 	let (mut near, far) = a11.split_at_col_mut(panel);
 	let (a01_near, a01_far) = a01.split_at_col(panel);
-	matmul_with_scratch(
+	matmul_prechecked(
 		backend,
 		near.rb_mut(),
 		Accum::Add,
@@ -1027,7 +1029,7 @@ fn trailing_update<T: ComplexField, B: Backend<T>>(
 		Conj::No,
 		a01_near,
 		Conj::No,
-		-one::<T>(),
+		&-one::<T>(),
 		here.reborrow(),
 		stack,
 	);
@@ -1060,7 +1062,7 @@ fn trailing_update<T: ComplexField, B: Backend<T>>(
 			);
 		},
 		move |par| {
-			matmul_with_scratch(
+			matmul_prechecked(
 				backend,
 				far,
 				Accum::Add,
@@ -1068,7 +1070,7 @@ fn trailing_update<T: ComplexField, B: Backend<T>>(
 				Conj::No,
 				a01_far,
 				Conj::No,
-				-one::<T>(),
+				&-one::<T>(),
 				par,
 				rest,
 			)

@@ -420,7 +420,8 @@ fn node<T: ComplexField, B: Backend<T>>(
 			);
 			let solve = backend.trsm_plan(call, par.shape());
 			debug_assert!(bound.holds(&backend.trsm_scratch(&solve)));
-			backend.trsm_run(
+			// the entry checked the stack against `bound` (#83)
+			backend.trsm_run_prechecked(
 				&solve,
 				a00.rb(),
 				Conj::Yes,
@@ -432,7 +433,7 @@ fn node<T: ComplexField, B: Backend<T>>(
 			let update =
 				backend.gemmt_plan(GemmtCall::new(rest, b, false), par.shape());
 			debug_assert!(bound.holds(&backend.gemmt_scratch(&update)));
-			backend.gemmt_run(
+			backend.gemmt_run_prechecked(
 				&update,
 				a11.rb_mut(),
 				Accum::Add,

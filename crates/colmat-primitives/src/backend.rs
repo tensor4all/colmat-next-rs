@@ -488,6 +488,36 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		)
 	}
 
+	/// [`Backend::gemmt_run`] for a caller that has already checked that `stack` holds the
+	/// caller-backed [`Backend::gemmt_scratch`] of `plan` at its width, or a bound on it: a
+	/// driver whose public entry checked its plan's bound (#83, proposed in this trial).
+	///
+	/// A backend may then skip its own stack check. A short stack must still panic, but it may
+	/// do so after parts of `dst` are written. The result is that of [`Backend::gemmt_run`] bit
+	/// for bit. The default calls [`Backend::gemmt_run`], check included.
+	///
+	/// # Panics
+	///
+	/// As [`Backend::gemmt_run`], except that a short stack may panic after `dst` is written.
+	#[allow(clippy::too_many_arguments)]
+	fn gemmt_run_prechecked(
+		&self,
+		plan: &Self::GemmtPlan,
+		dst: MatMut<'_, T, usize, usize>,
+		accum: Accum,
+		lhs: MatRef<'_, T, usize, usize>,
+		conj_lhs: Conj,
+		rhs: MatRef<'_, T, usize, usize>,
+		conj_rhs: Conj,
+		alpha: &T,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) {
+		self.gemmt_run(
+			plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
+		)
+	}
+
 	/// The backend's choice for one triangular solve. `Eq` as [`Backend::GemmPlan`].
 	type TrsmPlan: Copy
 		+ PartialEq
@@ -551,6 +581,26 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 			Some(buf) => MemStack::new(buf),
 			None => MemStack::new(&mut empty),
 		};
+		self.trsm_run(plan, tri, conj_tri, rhs, par, stack)
+	}
+
+	/// [`Backend::trsm_run`] for a caller that has already checked that `stack` holds the
+	/// caller-backed [`Backend::trsm_scratch`] of `plan` at its width, or a bound on it, as
+	/// [`Backend::gemmt_run_prechecked`] is to [`Backend::gemmt_run`]. The default calls
+	/// [`Backend::trsm_run`], check included.
+	///
+	/// # Panics
+	///
+	/// As [`Backend::trsm_run`], except that a short stack may panic after `rhs` is written.
+	fn trsm_run_prechecked(
+		&self,
+		plan: &Self::TrsmPlan,
+		tri: MatRef<'_, T, usize, usize>,
+		conj_tri: Conj,
+		rhs: MatMut<'_, T, usize, usize>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) {
 		self.trsm_run(plan, tri, conj_tri, rhs, par, stack)
 	}
 

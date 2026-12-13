@@ -292,6 +292,64 @@ pub fn matmul_with_scratch<
 	);
 }
 
+/// [`matmul_with_scratch`] without its stack check, for a caller that has already checked a
+/// bound on this call's scratch: a driver whose public entry checked its plan's bound, or a
+/// recursion whose entry checked its own (#83, proposed in this trial). The views are those of
+/// [`matmul_with_scratch`], already of one dynamic shape.
+///
+/// The caller promises that `stack` holds [`matmul_scratch`] of this call. With
+/// `debug_assertions` that is checked, before `dst` is written; without, a short stack still
+/// panics, inside the product, but parts of `dst` may already be written.
+///
+/// # Panics
+///
+/// When the shapes do not agree, before `dst` is written; when `stack` is short, as above.
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_prechecked<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	dst: MatMut<'_, T, usize, usize>,
+	accum: Accum,
+	lhs: MatRef<'_, T, usize, usize>,
+	conj_lhs: Conj,
+	rhs: MatRef<'_, T, usize, usize>,
+	conj_rhs: Conj,
+	alpha: &T,
+	par: Par,
+	stack: &mut MemStack,
+) {
+	precondition(
+		dst.nrows(),
+		dst.ncols(),
+		lhs.nrows(),
+		lhs.ncols(),
+		rhs.nrows(),
+		rhs.ncols(),
+	);
+	let (m, n, k) = (dst.nrows(), dst.ncols(), lhs.ncols());
+	let plan = (m != 0 && n != 0 && k != 0)
+		.then(|| backend.gemm_plan(GemmCall::new(m, n, k), par.shape()));
+	#[cfg(debug_assertions)]
+	if let Some(plan) = &plan {
+		let (req, width) = plan_needs(backend, plan, m, n, k, par.shape());
+		debug_assert!(stack.can_hold(req.caller_backed(width)));
+	}
+	matmul_imp(
+		backend,
+		dst,
+		accum,
+		lhs,
+		conj_lhs,
+		rhs,
+		conj_rhs,
+		alpha,
+		par,
+		stack,
+		Packing::Stack,
+		plan.as_ref(),
+	);
+}
+
 /// [`matmul_with_scratch`] with the scratch allocated by the call.
 ///
 /// # Allocation
