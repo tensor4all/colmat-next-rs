@@ -48,7 +48,7 @@
 use crate::backend::{Backend, Estimate, GemmtCall};
 use crate::mat::{AsMatMut, AsMatRef, MatMut, MatRef};
 use crate::matmul::{
-	matmul_needs, matmul_scratch_bound, matmul_with_conj, matmul_with_scratch,
+	matmul_needs, matmul_prechecked, matmul_scratch_bound, matmul_with_conj,
 };
 use crate::zip::Diag;
 use crate::{Accum, Conj, Par, ParShape, Shape};
@@ -433,7 +433,6 @@ pub fn run_recursive<T: ComplexField, B: Backend<T>>(
 	par: Par<'_>,
 	stack: Option<&mut MemStack>,
 ) {
-	let GemmtCall { n, k, strict } = plan.call;
 	let stack = stack.map(|stack| {
 		// before anything is written: the first product of the recursion would find a short
 		// stack only after the blocks before it ran
@@ -443,6 +442,41 @@ pub fn run_recursive<T: ComplexField, B: Backend<T>>(
 			take_region(stack, req.caller_backed_bytes(plan.width));
 		MemStack::new(region)
 	});
+	run_recursive_prechecked(
+		backend, plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par,
+		stack,
+	)
+}
+
+/// [`run_recursive`] without its stack check, for [`Backend::gemmt_run_prechecked`]: the
+/// caller has checked that `stack` (when given) holds [`recursive_scratch`] caller-backed at
+/// the plan's width, or a bound on it (#83, proposed in this trial). With `debug_assertions`
+/// that is checked, before `dst` is written.
+///
+/// # Panics
+///
+/// When `stack` cannot hold that: with `debug_assertions` before `dst` is written, otherwise
+/// inside the recursion, possibly after parts of `dst` are written.
+#[allow(clippy::too_many_arguments)]
+pub fn run_recursive_prechecked<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &RecursivePlan,
+	dst: MatMut<'_, T, usize, usize>,
+	accum: Accum,
+	lhs: MatRef<'_, T, usize, usize>,
+	conj_lhs: Conj,
+	rhs: MatRef<'_, T, usize, usize>,
+	conj_rhs: Conj,
+	alpha: &T,
+	par: Par<'_>,
+	stack: Option<&mut MemStack>,
+) {
+	let GemmtCall { n, k, strict } = plan.call;
+	debug_assert!(stack.as_ref().is_none_or(|stack| {
+		stack.can_hold(
+			recursive_scratch(backend, plan).caller_backed(plan.width),
+		)
+	}));
 	if n == 0 || k == 0 {
 		// the driver handles both; a backend called directly does the same
 		if accum == Accum::Replace && k == 0 {
@@ -483,7 +517,8 @@ fn block<T: ComplexField, B: Backend<T>>(
 ) {
 	let alpha = T::copy_impl(op.alpha);
 	match stack {
-		Some(stack) => matmul_with_scratch(
+		// the recursion's entry checked the stack for every product (#83)
+		Some(stack) => matmul_prechecked(
 			op.backend,
 			dst,
 			accum,
@@ -491,7 +526,7 @@ fn block<T: ComplexField, B: Backend<T>>(
 			op.conj_lhs,
 			rhs,
 			op.conj_rhs,
-			alpha,
+			&alpha,
 			par,
 			stack,
 		),
@@ -648,7 +683,7 @@ fn gemmt_needs<T: ComplexField, B: Backend<T>>(
 /// ([`.caller_backed(par.degree())`](ScratchReq::caller_backed)); the call takes it at the width
 /// of the backend's plan, which is at most that. The call allocates nothing else if the backend
 /// keeps its contract. The rounding is that of
-/// the matrix product ([`matmul_with_scratch`], "Rounding on a team"): the same call at the same
+/// the matrix product ([`matmul_with_scratch`](crate::matmul::matmul_with_scratch), "Rounding on a team"): the same call at the same
 /// width gives the same bits.
 ///
 /// # Panics

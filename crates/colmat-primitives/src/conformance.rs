@@ -55,6 +55,12 @@
 //! like the product, and doubled again for a complex scalar, whose products round each
 //! component.
 //!
+//! The prechecked run methods ([`Backend::gemm_run_prechecked`],
+//! [`Backend::gemmt_run_prechecked`], [`Backend::trsm_run_prechecked`], #83) give the bits of
+//! the checked methods on the same plan and a stack of exactly its scratch, on `Par::Seq` and
+//! on teams: one check per primitive ([`gemm_run_prechecked_matches_run`],
+//! [`gemmt_run_prechecked_matches_run`], [`trsm_run_prechecked_matches_run`]).
+//!
 //! For the triangular solve ([`Backend::trsm_run`], #66), the same five checks (`trsm_*`), on the
 //! four triangles (lower or upper, unit or not) through the driver and on the lower ones through
 //! the backend, with a right-hand side whose columns are 4 KiB apart among the layouts.
@@ -152,6 +158,7 @@ mod gemmt;
 mod lu;
 mod monotone;
 mod potrf;
+mod prechecked;
 // the check runs on teams, so it exists with them only
 #[cfg(feature = "threadteam")]
 mod scratch;
@@ -161,6 +168,7 @@ pub use gemmt::*;
 pub use lu::*;
 pub use monotone::*;
 pub use potrf::*;
+pub use prechecked::*;
 #[cfg(feature = "threadteam")]
 pub use scratch::*;
 pub use swap::*;
@@ -980,6 +988,18 @@ macro_rules! backend_conformance_tests {
 					);
 				}
 				#[test]
+				fn gemm_run_prechecked_matches_run() {
+					$crate::conformance::gemm_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn gemmt_run_prechecked_matches_run() {
+					$crate::conformance::gemmt_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn trsm_run_prechecked_matches_run() {
+					$crate::conformance::trsm_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
 				fn trsm_matches_the_reference() {
 					$crate::conformance::trsm_matches_the_reference_with::<Scalar, _>(
 						&$backend, &$bound,
@@ -1223,6 +1243,18 @@ macro_rules! backend_conformance_tests {
 					$crate::conformance::gemmt_plan_is_a_function_of_its_inputs::<Scalar, _>(
 						&$backend,
 					);
+				}
+				#[test]
+				fn gemm_run_prechecked_matches_run() {
+					$crate::conformance::gemm_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn gemmt_run_prechecked_matches_run() {
+					$crate::conformance::gemmt_run_prechecked_matches_run::<Scalar, _>(&$backend);
+				}
+				#[test]
+				fn trsm_run_prechecked_matches_run() {
+					$crate::conformance::trsm_run_prechecked_matches_run::<Scalar, _>(&$backend);
 				}
 				#[test]
 				fn trsm_matches_the_reference() {

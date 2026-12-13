@@ -4,7 +4,7 @@ use colmat_base::mat::{MatMut, MatRef};
 use colmat_base::workspace::ScratchReq;
 use colmat_base::{Accum, Conj, Par, ParShape, c32, c64};
 use colmat_primitives::gemmt::{
-	RecursivePlan, recursive_scratch, run_recursive,
+	RecursivePlan, recursive_scratch, run_recursive, run_recursive_prechecked,
 };
 use colmat_primitives::generic::{generic_ns_per_mac, run_generic};
 use colmat_primitives::lu::{LuLeafPlan, lu_leaf_scratch, run_lu_leaf};
@@ -14,7 +14,9 @@ use colmat_primitives::potrf::{
 };
 use colmat_primitives::split::{TilePlan, split_product};
 use colmat_primitives::swap::{SwapPlan, run_swap};
-use colmat_primitives::trsm::{SolvePlan, run_solve, solve_scratch};
+use colmat_primitives::trsm::{
+	SolvePlan, run_solve, run_solve_prechecked, solve_scratch,
+};
 use colmat_primitives::{
 	Backend, Estimate, GemmCall, GemmtCall, LuLeafCall, PotrfLeafCall,
 	SwapRowsCall, TrsmCall,
@@ -294,6 +296,10 @@ macro_rules! native {
 			}
 
 			/// The packed kernels' `*_with_stack` entries, with their memory from `stack`.
+			///
+			/// The stack check is the carving of the tiles' slots from the plan's stored
+			/// bound (#83): no query is repeated, so [`Backend::gemm_run_prechecked`] keeps
+			/// its default, this method.
 			fn gemm_run(
 				&self,
 				plan: &GemmPlan,
@@ -358,7 +364,25 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
-				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack))
+				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack), false)
+			}
+
+			/// The recursion without its stack check: the caller checked the plan's bound
+			/// (#83). The x86-64 kernel keeps its own check.
+			fn gemmt_run_prechecked(
+				&self,
+				plan: &GemmtPlan,
+				dst: MatMut<'_, $ty, usize, usize>,
+				accum: Accum,
+				lhs: MatRef<'_, $ty, usize, usize>,
+				conj_lhs: Conj,
+				rhs: MatRef<'_, $ty, usize, usize>,
+				conj_rhs: Conj,
+				alpha: &$ty,
+				par: Par<'_>,
+				stack: &mut MemStack,
+			) {
+				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack), true)
 			}
 
 			/// The recursion's products and the x86-64 kernel with their allocating entries
@@ -375,7 +399,7 @@ macro_rules! native {
 				alpha: &$ty,
 				par: Par<'_>,
 			) {
-				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, None)
+				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, None, false)
 			}
 
 			type TrsmPlan = SolvePlan;
@@ -410,6 +434,23 @@ macro_rules! native {
 				#[cfg(feature = "trace-plans")]
 				colmat_primitives::trace::note(colmat_primitives::trace::Primitive::Trsm, plan);
 				run_solve(self, plan, tri, conj_tri, rhs, par, stack)
+			}
+
+			/// The recursion without its stack check: the caller checked the plan's bound
+			/// (#83).
+			fn trsm_run_prechecked(
+				&self,
+				plan: &SolvePlan,
+				tri: MatRef<'_, $ty, usize, usize>,
+				conj_tri: Conj,
+				rhs: MatMut<'_, $ty, usize, usize>,
+				par: Par<'_>,
+				stack: &mut MemStack,
+			) {
+				plan.check(&tri, &rhs, &par);
+				#[cfg(feature = "trace-plans")]
+				colmat_primitives::trace::note(colmat_primitives::trace::Primitive::Trsm, plan);
+				run_solve_prechecked(self, plan, tri, conj_tri, rhs, par, stack)
 			}
 
 			type PotrfLeafPlan = LeafPlan;
@@ -914,6 +955,7 @@ fn native_gemmt_run<T: Native>(
 	alpha: &T,
 	par: Par<'_>,
 	stack: Option<&mut MemStack>,
+	prechecked: bool,
 ) where
 	NativeBackend: Backend<T>,
 {
@@ -931,6 +973,20 @@ fn native_gemmt_run<T: Native>(
 		plan,
 	);
 	match plan.path {
+		// the caller checked the stack against the plan's bound (#83)
+		GemmtPath::Recursive if prechecked => run_recursive_prechecked(
+			&NativeBackend,
+			&plan.recursive,
+			dst,
+			accum,
+			lhs,
+			conj_lhs,
+			rhs,
+			conj_rhs,
+			alpha,
+			par,
+			stack,
+		),
 		GemmtPath::Recursive => run_recursive(
 			&NativeBackend,
 			&plan.recursive,

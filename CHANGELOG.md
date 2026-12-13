@@ -152,6 +152,25 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `colmat-primitives`, `colmat-kernels`, `colmat-lapack` (#83, step 3 option (b), proposed in
+  this trial; option 1 as the maintainer decided on #83): the stack is checked once per
+  factorization, at the driver's public entry. `Backend` gains `gemm_run_prechecked`,
+  `gemmt_run_prechecked` and `trsm_run_prechecked`, for a caller that has checked the plan's
+  scratch; they may write the output before a short stack panics. Their defaults call the
+  checked methods, so `GenericBackend` and other backends are unchanged: an additive,
+  minor-version API change. The `# Panics` contracts of `gemm_run`, `gemmt_run` and `trsm_run`
+  are unchanged. `NativeBackend` overrides the `gemmt` and `trsm` ones without the stack check;
+  its `gemm_run` repeats no query, so it keeps the default. `matmul_prechecked` and
+  `trsm_prechecked` are new entries without the check, and `run_solve_prechecked` and
+  `run_recursive_prechecked` are the recursions without it. `llt_in_place`, `lu_in_place_with` and the recursions of `gemmt` and
+  `trsm` call these after their own entry has checked a bound. Every skipped check is a
+  `debug_assert!`. Without `debug_assertions`, a short stack passed straight to a prechecked
+  entry panics inside the call, possibly after part of the output is written. The bits are
+  unchanged (`gemm_run_prechecked_matches_run`, `gemmt_run_prechecked_matches_run` and
+  `trsm_run_prechecked_matches_run` in the conformance suite; `parity/llt`, `parity/lu`).
+  Measured on an Apple M1 Pro on `Par::Seq`: 6–10 % less time for LU `f64` at orders 16 to 64,
+  and 4–6 % for LLT `f64` at 48 to 128. This is not enough to reach #83's ±5 % against
+  colmat-rs at those orders.
 - `colmat-primitives` (#83, step 3 option (a)): `matmul_with_scratch` builds the GEMM plan once.
   It sizes the stack check from that plan and runs the same plan; before, the check and the run
   each built their own. The result and the scratch it asks for are unchanged. Measured on an

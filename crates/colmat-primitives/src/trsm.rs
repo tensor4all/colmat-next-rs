@@ -61,9 +61,7 @@
 
 use crate::backend::{Backend, Estimate, TrsmCall};
 use crate::mat::{AsMatMut, AsMatRef, MatMut, MatRef};
-use crate::matmul::{
-	matmul_scratch, matmul_scratch_bound, matmul_with_scratch,
-};
+use crate::matmul::{matmul_prechecked, matmul_scratch, matmul_scratch_bound};
 use crate::{Accum, Conj, Par, ParShape, Shape};
 use colmat_base::workspace::{ScratchReq, carve, region_bytes, take_region};
 use colmat_base::{unzip, zip};
@@ -840,7 +838,38 @@ pub fn run_solve<T: ComplexField, B: Backend<T>>(
 	let req = solve_scratch(backend, plan);
 	equator::assert!(stack.can_hold(req.caller_backed(plan.width)));
 	let (region, _) = take_region(stack, req.caller_backed_bytes(plan.width));
-	let stack = MemStack::new(region);
+	run_solve_prechecked(
+		backend,
+		plan,
+		tri,
+		conj_tri,
+		rhs,
+		par,
+		MemStack::new(region),
+	)
+}
+
+/// [`run_solve`] without its stack check, for [`Backend::trsm_run_prechecked`]: the caller
+/// has checked that `stack` holds [`solve_scratch`] caller-backed at the plan's width, or a
+/// bound on it (#83, proposed in this trial). With `debug_assertions` that is checked, before
+/// `rhs` is written.
+///
+/// # Panics
+///
+/// When `stack` cannot hold that: with `debug_assertions` before `rhs` is written, otherwise
+/// inside the recursion, possibly after parts of `rhs` are solved.
+pub fn run_solve_prechecked<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &SolvePlan,
+	tri: MatRef<'_, T, usize, usize>,
+	conj_tri: Conj,
+	rhs: MatMut<'_, T, usize, usize>,
+	par: Par<'_>,
+	stack: &mut MemStack,
+) {
+	debug_assert!(
+		stack.can_hold(solve_scratch(backend, plan).caller_backed(plan.width))
+	);
 	let solve = Solve {
 		backend,
 		unit: plan.call.unit,
@@ -987,7 +1016,8 @@ fn node<T: ComplexField, B: Backend<T>>(
 	let (tri_tl, _, tri_bl, tri_br) = tri.split_at(bs, bs);
 	let (mut top, mut bot) = rhs.split_at_row_mut(bs);
 	node(solve, tri_tl, top.rb_mut(), par.reborrow(), stack);
-	matmul_with_scratch(
+	// the solve's entry checked the stack for every product (#83)
+	matmul_prechecked(
 		solve.backend,
 		bot.rb_mut(),
 		Accum::Add,
@@ -995,7 +1025,7 @@ fn node<T: ComplexField, B: Backend<T>>(
 		solve.conj,
 		top.rb(),
 		Conj::No,
-		-one::<T>(),
+		&-one::<T>(),
 		par.reborrow(),
 		stack,
 	);
@@ -1407,6 +1437,52 @@ pub fn trsm_with_scratch<T: ComplexField, B: Backend<T>, N: Shape, K: Shape>(
 		rhs,
 		par,
 		Some(stack),
+		false,
+	);
+}
+
+/// [`trsm_with_scratch`] without its stack check, for a caller that has already checked a
+/// bound on this call's scratch: a driver whose public entry checked its plan's bound (#83,
+/// proposed in this trial). The views are those of [`trsm_with_scratch`], already of one
+/// dynamic shape. The solve runs through [`Backend::trsm_run_prechecked`].
+///
+/// The caller promises that `stack` holds [`trsm_scratch`] of this call. With
+/// `debug_assertions` that is checked, before `rhs` is written; without, a short stack still
+/// panics, inside the solve, but parts of `rhs` may already be written.
+///
+/// # Panics
+///
+/// When `tri` is not square or `rhs` has another number of rows, before `rhs` is written; when
+/// `stack` is short, as above.
+#[track_caller]
+pub fn trsm_prechecked<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	tri: MatRef<'_, T, usize, usize>,
+	triangular: Triangular,
+	conj_tri: Conj,
+	rhs: MatMut<'_, T, usize, usize>,
+	par: Par,
+	stack: &mut MemStack,
+) {
+	precondition(tri.nrows(), tri.ncols(), rhs.nrows(), rhs.ncols());
+	debug_assert!(trsm_fits(
+		backend,
+		triangular,
+		rhs.nrows(),
+		rhs.ncols(),
+		(rhs.row_stride(), rhs.col_stride()),
+		par.shape(),
+		stack,
+	));
+	trsm_imp(
+		backend,
+		tri,
+		triangular,
+		conj_tri,
+		rhs,
+		par,
+		Some(stack),
+		true,
 	);
 }
 
@@ -1438,6 +1514,7 @@ pub fn trsm_with_conj<T: ComplexField, B: Backend<T>, N: Shape, K: Shape>(
 		rhs.as_dyn_mut().as_dyn_stride_mut(),
 		par,
 		None,
+		false,
 	);
 }
 
@@ -1487,6 +1564,7 @@ pub fn trsm<
 }
 
 /// The driver: shapes agree; `Some(stack)` holds [`trsm_scratch`].
+#[allow(clippy::too_many_arguments)]
 fn trsm_imp<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	tri: MatRef<'_, T, usize, usize>,
@@ -1495,6 +1573,7 @@ fn trsm_imp<T: ComplexField, B: Backend<T>>(
 	rhs: MatMut<'_, T, usize, usize>,
 	par: Par,
 	stack: Option<&mut MemStack>,
+	prechecked: bool,
 ) {
 	let (n, k) = (rhs.nrows(), rhs.ncols());
 	if n == 0 || k == 0 {
@@ -1515,6 +1594,9 @@ fn trsm_imp<T: ComplexField, B: Backend<T>>(
 	);
 	let plan = backend.trsm_plan(call, par.shape());
 	match stack {
+		Some(stack) if prechecked => {
+			backend.trsm_run_prechecked(&plan, tri, conj_tri, rhs, par, stack)
+		},
 		Some(stack) => backend.trsm_run(&plan, tri, conj_tri, rhs, par, stack),
 		None => backend.trsm_run_alloc(&plan, tri, conj_tri, rhs, par),
 	}
