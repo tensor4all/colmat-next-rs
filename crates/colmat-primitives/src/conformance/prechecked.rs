@@ -1,12 +1,26 @@
 //! The prechecked run methods ([`Backend::gemm_run_prechecked`],
 //! [`Backend::gemmt_run_prechecked`], [`Backend::trsm_run_prechecked`], #83): the same bits as
-//! the checked ones. That the checked methods still panic on a short stack before writing is
-//! the `*_run_checks_its_inputs` checks' part.
+//! the checked ones, on a stack of exactly the plan's scratch and on one with a surplus, as a
+//! driver passes the rest of its larger stack. That the checked methods still panic on a short
+//! stack before writing is the `*_run_checks_its_inputs` checks' part.
 
 use super::{Rng, Scalar, gemm_stack, gemmt_stack, trsm_stack};
 use crate::backend::{Backend, GemmCall, GemmtCall, TrsmCall};
 use crate::{Accum, Conj, Mat, Par};
-use dyn_stack::{MemBuffer, MemStack};
+use dyn_stack::{MemBuffer, MemStack, StackReq};
+
+/// The surplus of the padded stack: a run carves from its plan's bound, never from the
+/// stack's capacity, so the surplus must not change the bits (#98 review).
+const SURPLUS: usize = 1024;
+
+/// The runs each check compares: the checked method on the plan's scratch, then the
+/// prechecked one on the plan's scratch and on it plus [`SURPLUS`] bytes.
+const RUNS: [(bool, usize); 3] = [(false, 0), (true, 0), (true, SURPLUS)];
+
+/// A buffer of `req` and `surplus` more bytes.
+fn buffer(req: StackReq, surplus: usize) -> MemBuffer {
+	MemBuffer::new(req.and(StackReq::new::<u8>(surplus)))
+}
 
 /// The shapes of the checks, `(n, k)`: below, at and above the recursions' base cases, smaller
 /// under Miri.
@@ -40,8 +54,9 @@ fn on_width(width: usize, go: impl FnOnce(Par<'_>)) {
 }
 
 /// [`Backend::gemm_run_prechecked`] gives the bits of [`Backend::gemm_run`] on the same plan,
-/// both on a stack of exactly the plan's scratch, for `m x n x k` products with `m = n + 3`,
-/// on `Par::Seq` and, with `threadteam`, on teams of 2 and 4.
+/// the checked one on a stack of exactly the plan's scratch and the prechecked one on that and
+/// on a stack 1 KiB larger, for `m x n x k` products with `m = n + 3`, on `Par::Seq` and, with
+/// `threadteam`, on teams of 2 and 4.
 ///
 /// # Panics
 ///
@@ -57,12 +72,12 @@ pub fn gemm_run_prechecked_matches_run<T: Scalar, B: Backend<T>>(backend: &B) {
 		let c = Mat::<T>::from_fn(m, n, |_, _| rng.scalar());
 		let alpha = T::from_parts(-1.0, 0.5);
 		for &width in widths() {
-			let run = |prechecked: bool| {
+			let run = |(prechecked, surplus): (bool, usize)| {
 				let mut dst = c.clone();
 				on_width(width, |par| {
 					let plan =
 						backend.gemm_plan(GemmCall::new(m, n, k), par.shape());
-					let mut buf = MemBuffer::new(gemm_stack(backend, &plan));
+					let mut buf = buffer(gemm_stack(backend, &plan), surplus);
 					let stack = MemStack::new(&mut buf);
 					let (dst, lhs, rhs) =
 						(dst.as_mut(), a.as_ref(), b.as_ref());
@@ -96,10 +111,13 @@ pub fn gemm_run_prechecked_matches_run<T: Scalar, B: Backend<T>>(backend: &B) {
 				});
 				dst
 			};
-			assert!(
-				run(false) == run(true),
-				"{name} gemm {m}x{n}x{k} width {width}: the prechecked run differs"
-			);
+			let checked = run(RUNS[0]);
+			for &(prechecked, surplus) in &RUNS[1..] {
+				assert!(
+					run((prechecked, surplus)) == checked,
+					"{name} gemm {m}x{n}x{k} width {width}: the prechecked run differs, surplus {surplus}"
+				);
+			}
 		}
 	}
 }
@@ -121,12 +139,12 @@ pub fn gemmt_run_prechecked_matches_run<T: Scalar, B: Backend<T>>(backend: &B) {
 		let c = Mat::<T>::from_fn(n, n, |_, _| rng.scalar());
 		let alpha = T::from_parts(-1.0, 0.0);
 		for &width in widths() {
-			let run = |prechecked: bool| {
+			let run = |(prechecked, surplus): (bool, usize)| {
 				let mut dst = c.clone();
 				on_width(width, |par| {
 					let plan = backend
 						.gemmt_plan(GemmtCall::new(n, k, false), par.shape());
-					let mut buf = MemBuffer::new(gemmt_stack(backend, &plan));
+					let mut buf = buffer(gemmt_stack(backend, &plan), surplus);
 					let stack = MemStack::new(&mut buf);
 					let (dst, lhs, rhs) =
 						(dst.as_mut(), a.as_ref(), b.as_ref().transpose());
@@ -160,10 +178,13 @@ pub fn gemmt_run_prechecked_matches_run<T: Scalar, B: Backend<T>>(backend: &B) {
 				});
 				dst
 			};
-			assert!(
-				run(false) == run(true),
-				"{name} gemmt {n}x{n}x{k} width {width}: the prechecked run differs"
-			);
+			let checked = run(RUNS[0]);
+			for &(prechecked, surplus) in &RUNS[1..] {
+				assert!(
+					run((prechecked, surplus)) == checked,
+					"{name} gemmt {n}x{n}x{k} width {width}: the prechecked run differs, surplus {surplus}"
+				);
+			}
 		}
 	}
 }
@@ -190,7 +211,7 @@ pub fn trsm_run_prechecked_matches_run<T: Scalar, B: Backend<T>>(backend: &B) {
 		});
 		let rhs = Mat::<T>::from_fn(n, k, |_, _| rng.scalar());
 		for &width in widths() {
-			let run = |prechecked: bool| {
+			let run = |(prechecked, surplus): (bool, usize)| {
 				let mut x = rhs.clone();
 				on_width(width, |par| {
 					let view = x.as_mut();
@@ -202,7 +223,7 @@ pub fn trsm_run_prechecked_matches_run<T: Scalar, B: Backend<T>>(backend: &B) {
 						view.col_stride(),
 					);
 					let plan = backend.trsm_plan(call, par.shape());
-					let mut buf = MemBuffer::new(trsm_stack(backend, &plan));
+					let mut buf = buffer(trsm_stack(backend, &plan), surplus);
 					let stack = MemStack::new(&mut buf);
 					if prechecked {
 						backend.trsm_run_prechecked(
@@ -226,10 +247,13 @@ pub fn trsm_run_prechecked_matches_run<T: Scalar, B: Backend<T>>(backend: &B) {
 				});
 				x
 			};
-			assert!(
-				run(false) == run(true),
-				"{name} trsm {n}x{k} width {width}: the prechecked run differs"
-			);
+			let checked = run(RUNS[0]);
+			for &(prechecked, surplus) in &RUNS[1..] {
+				assert!(
+					run((prechecked, surplus)) == checked,
+					"{name} trsm {n}x{k} width {width}: the prechecked run differs, surplus {surplus}"
+				);
+			}
 		}
 	}
 }

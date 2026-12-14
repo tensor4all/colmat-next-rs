@@ -806,8 +806,9 @@ pub fn gemm_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 /// was, when `par` is not of the plan's shape (planned for a team of four and run on one thread;
 /// planned for one thread and run on a team of two), when the views are not of the plan's call,
 /// and when the stack is empty while the plan needs scratch (at `Par::Seq` and on a team of
-/// four); with the right inputs it runs. The
-/// driver panics on operands of mismatched shapes.
+/// four); with the right inputs it runs. [`Backend::gemm_run_prechecked`] panics on that empty
+/// stack too, at `Par::Seq`, though it may write first (#83). The driver panics on operands of
+/// mismatched shapes.
 ///
 /// # Panics
 ///
@@ -823,28 +824,57 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 	let one = T::from_parts(1.0, 0.0);
 	// runs `plan` on the first `rows` rows, with the plan's scratch or, when `empty`, an empty
 	// stack; returns whether it panicked, and `dst`
-	let attempt =
-		|plan: &B::GemmPlan, rows: usize, empty: bool, par: Par<'_>| {
-			let mut dst = before.as_ref().subrows(0, rows).to_owned();
-			let req = gemm_stack(backend, plan);
-			let mut buf = MemBuffer::new(req);
-			let len = if empty { 0 } else { req.size_bytes() };
-			let lhs = a.as_ref().subrows(0, rows);
-			let r = catch_unwind(AssertUnwindSafe(|| {
-				backend.gemm_run(
+	// `prechecked` runs `Backend::gemm_run_prechecked` instead
+	let attempt_with = |plan: &B::GemmPlan,
+	                    rows: usize,
+	                    empty: bool,
+	                    prechecked: bool,
+	                    par: Par<'_>| {
+		let mut dst = before.as_ref().subrows(0, rows).to_owned();
+		let req = gemm_stack(backend, plan);
+		let mut buf = MemBuffer::new(req);
+		let len = if empty { 0 } else { req.size_bytes() };
+		let lhs = a.as_ref().subrows(0, rows);
+		let r = catch_unwind(AssertUnwindSafe(|| {
+			let (dst, lhs, rhs) = (
+				dst.as_mut().as_dyn_stride_mut(),
+				lhs.as_dyn_stride(),
+				b.as_ref().as_dyn_stride(),
+			);
+			let stack = MemStack::new(&mut buf[..len]);
+			if prechecked {
+				backend.gemm_run_prechecked(
 					plan,
-					dst.as_mut().as_dyn_stride_mut(),
+					dst,
 					Accum::Add,
-					lhs.as_dyn_stride(),
+					lhs,
 					Conj::No,
-					b.as_ref().as_dyn_stride(),
+					rhs,
 					Conj::No,
 					&one,
 					par,
-					MemStack::new(&mut buf[..len]),
+					stack,
 				)
-			}));
-			(r.is_err(), dst)
+			} else {
+				backend.gemm_run(
+					plan,
+					dst,
+					Accum::Add,
+					lhs,
+					Conj::No,
+					rhs,
+					Conj::No,
+					&one,
+					par,
+					stack,
+				)
+			}
+		}));
+		(r.is_err(), dst)
+	};
+	let attempt =
+		|plan: &B::GemmPlan, rows: usize, empty: bool, par: Par<'_>| {
+			attempt_with(plan, rows, empty, false, par)
 		};
 	let name = core::any::type_name::<T>();
 	let call = GemmCall::new(m, n, k);
@@ -901,6 +931,17 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 				"{name}: an empty stack for a plan with scratch, at width {width}"
 			);
 		}
+	}
+
+	// The prechecked method must still panic on a short stack, though it may write first
+	// (#98 review): with debug assertions a backend that skips its check asserts the
+	// stack instead.
+	if gemm_stack(backend, &plan).size_bytes() != 0 {
+		let (panicked, _) = attempt_with(&plan, m, true, true, Par::Seq);
+		assert!(
+			panicked,
+			"{name}: gemm_run_prechecked ran on an empty stack for a plan with scratch"
+		);
 	}
 
 	let (panicked, dst) = attempt(&plan, m, false, Par::Seq);
