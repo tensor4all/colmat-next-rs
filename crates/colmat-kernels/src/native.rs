@@ -298,8 +298,8 @@ macro_rules! native {
 			/// The packed kernels' `*_with_stack` entries, with their memory from `stack`.
 			///
 			/// The stack check is the carving of the tiles' slots from the plan's stored
-			/// bound (#83): no query is repeated, so [`Backend::gemm_run_prechecked`] keeps
-			/// its default, this method.
+			/// bound (#83): no query is repeated, so [`Backend::gemm_run_prechecked`] runs
+			/// this method's body, with the stack only asserted under `debug_assertions`.
 			fn gemm_run(
 				&self,
 				plan: &GemmPlan,
@@ -313,6 +313,28 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
+				native_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack))
+			}
+
+			/// [`Backend::gemm_run`]: the carving there already reads only the plan's
+			/// bound, so nothing is skipped; with `debug_assertions` the stack is asserted to
+			/// hold that bound at the plan's width, before `dst` is written (#98 review).
+			fn gemm_run_prechecked(
+				&self,
+				plan: &GemmPlan,
+				dst: MatMut<'_, $ty, usize, usize>,
+				accum: Accum,
+				lhs: MatRef<'_, $ty, usize, usize>,
+				conj_lhs: Conj,
+				rhs: MatRef<'_, $ty, usize, usize>,
+				conj_rhs: Conj,
+				alpha: &$ty,
+				par: Par<'_>,
+				stack: &mut MemStack,
+			) {
+				debug_assert!(
+					stack.can_hold(plan.scratch.caller_backed(plan.tiles.estimate().width))
+				);
 				native_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack))
 			}
 
@@ -744,7 +766,9 @@ fn native_run<T: Native>(
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
 		GemmPath::X86Avx2 | GemmPath::X86Avx512 => {
 			let instr = x86_instr(plan.path).unwrap();
-			// every tile's slot is the plan's bound, which holds the tile's own request
+			// every tile's slot is the plan's bound, which holds the tile's own request:
+			// carved from the plan's bound, never from the stack's capacity, so a larger
+			// stack (a driver's remainder) cannot change the tiling or the bits (#98 review)
 			let tile_req = |_, _| {
 				if from_stack {
 					plan.scratch.per_member
@@ -778,7 +802,9 @@ fn native_run<T: Native>(
 		},
 		GemmPath::T4aGemm => {
 			// every tile's slot is the plan's bound, which holds the tile's own request: a
-			// stack sized by `gemm_scratch` is the one the run splits (#83)
+			// stack sized by `gemm_scratch` is the one the run splits (#83); carved from the
+			// plan's bound, never from the stack's capacity, so a larger stack cannot change
+			// the tiling or the bits (#98 review)
 			let tile_req = |_, _| {
 				if from_stack {
 					plan.scratch.per_member
