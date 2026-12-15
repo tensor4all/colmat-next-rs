@@ -27,5 +27,7 @@ std = ["colmat-traits/std", "colmat-base/std", "colmat-primitives/std", "dyn-sta
 # The parallel route of `colmat-base` (#20).
 threadteam = ["std", "colmat-base/threadteam", "colmat-primitives/threadteam"]
 
+# Counts calls and driver plan builds (`colmat_primitives::probe`, #100).
+probe-counters = ["std", "colmat-primitives/probe-counters"]
 [lints]
 workspace = true

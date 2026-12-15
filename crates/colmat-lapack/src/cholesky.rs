@@ -183,6 +183,7 @@ impl LltPlan {
 		col_stride: isize,
 		par: ParShape,
 	) -> Self {
+		colmat_primitives::probe_hooks::note_driver_plan();
 		let blocking = LltBlocking::of::<T>();
 		let leaf = Ord::min(n, blocking.leaf);
 		let mut scratch = if leaf == 0 {
@@ -340,6 +341,7 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 	let blocking = plan.blocking;
 	let req = plan.scratch;
 	let width = par.degree().max(1);
+	colmat_primitives::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);
@@ -482,6 +484,7 @@ pub fn llt_solve_in_place<T: ComplexField, B: Backend<T>>(
 ) {
 	let n = l.nrows();
 	equator::assert!(all(l.ncols() == n, rhs.nrows() == n));
+	colmat_primitives::probe_hooks::note_stack_check();
 	equator::assert!(
 		stack.can_hold(
 			llt_solve_in_place_scratch(

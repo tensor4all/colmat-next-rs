@@ -201,6 +201,7 @@ impl LeafPlan {
 	/// strides) or `par` is not of the plan's parallelism.
 	#[track_caller]
 	pub fn check<T>(&self, a: &MatMut<'_, T, usize, usize>, par: &Par<'_>) {
+		crate::probe_hooks::note_plan_check();
 		let PotrfLeafCall {
 			n,
 			row_stride,

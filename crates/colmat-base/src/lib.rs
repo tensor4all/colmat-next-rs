@@ -537,6 +537,9 @@ pub mod mat;
 mod par;
 /// permutation matrix
 pub mod perm;
+/// the team dispatches of the calling thread (feature `probe-counters`)
+#[cfg(feature = "probe-counters")]
+pub mod probe;
 /// row vector
 pub mod row;
 /// helper utilities

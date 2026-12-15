@@ -20,3 +20,5 @@ mutants.out.old/
 
 # The parity crates have their own workspaces (parity/llt/colmat-rs)
 /parity/**/target
+# and so does the colmat-rs side of F2 (probes/f2/colmat-rs)
+/probes/**/target

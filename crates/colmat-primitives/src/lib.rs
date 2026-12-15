@@ -24,6 +24,7 @@
 //!   and the kernel every backend of this repository runs;
 //! - [`trsm`]: the triangular solve: its driver, and the recursion over any backend's product;
 //! - `trace` (feature `trace-plans`): the plans that ran;
+//! - `probe` (feature `probe-counters`): the call counters of the per-call fixed cost;
 //! - `conformance` (feature `conformance`): the conformance suite a backend runs in its tests.
 //!
 //! # Provenance
@@ -54,6 +55,10 @@ pub mod generic;
 pub mod lu;
 pub mod matmul;
 pub mod potrf;
+#[cfg(feature = "probe-counters")]
+pub mod probe;
+#[doc(hidden)]
+pub mod probe_hooks;
 pub mod split;
 pub mod swap;
 #[cfg(feature = "trace-plans")]

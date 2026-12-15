@@ -93,6 +93,11 @@ jobs:
       - run: >-
           cargo test -p colmat-primitives -p colmat-kernels --profile ci
           --features colmat-primitives/trace-plans,colmat-kernels/trace-plans -- trace
+      # The call counters (`probe-counters`, #100) are off by default: F1 and the doc test once
+      # with them.
+      - run: >-
+          cargo test -p colmat-core --profile ci --features probe-counters --test probe_counts
+      - run: cargo test -p colmat-primitives --profile ci --features probe-counters --doc probe
 
   msrv:
     name: msrv

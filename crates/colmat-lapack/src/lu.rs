@@ -345,6 +345,7 @@ impl LuPlan {
 		par: ParShape,
 		params: &LuParams,
 	) -> Self {
+		colmat_primitives::probe_hooks::note_driver_plan();
 		let size = Ord::min(nrows, ncols);
 		let scratch = ScratchReq::shared(StackReq::new::<usize>(size)).and(
 			recursion_bound::<T, B>(
@@ -742,6 +743,7 @@ pub fn lu_in_place_with<'out, I: Index, T: ComplexField, B: Backend<T>>(
 		params,
 	)));
 	let width = par.degree().max(1);
+	colmat_primitives::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);
@@ -1220,6 +1222,7 @@ pub fn lu_solve_in_place<I: Index, T: ComplexField, B: Backend<T>>(
 		(rhs.row_stride(), rhs.col_stride()),
 		par.shape(),
 	);
+	colmat_primitives::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(par.degree().max(1))));
 	let mut rhs = rhs;
 	let mut par = par;

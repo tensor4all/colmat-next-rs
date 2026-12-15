@@ -1,0 +1,18 @@
+# The colmat-rs side of F2 (#100): see `../README.md`. Its own workspace, with its own
+# `Cargo.lock`, as `parity/llt/colmat-rs`, so that colmat-rs builds with the dependencies it ships
+# with.
+[package]
+name = "f2-colmat-rs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+# The colmat-rs revision of the parity checks (`parity/llt/colmat-rs`).
+colmat = { git = "https://github.com/tensor4all/colmat-rs", rev = "55bf149f2270cbb0434610b5b892678ae1d982ad", default-features = false, features = ["std", "threadteam"] }
+
+[profile.release]
+debug = false
+
+[workspace]

@@ -176,6 +176,7 @@ impl LuLeafPlan {
 		trans: &[usize],
 		par: &Par<'_>,
 	) {
+		crate::probe_hooks::note_plan_check();
 		let LuLeafCall {
 			m,
 			n,

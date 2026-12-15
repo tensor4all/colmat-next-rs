@@ -9,6 +9,22 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Probes of the per-call fixed cost (#100; class F of tensor4all-meta
+  `docs/design/colmat-benchmark-probes.md`, proposed in this trial). Feature `probe-counters`
+  (off by default; without it nothing is compiled and the hooks are empty inline functions):
+  `colmat_primitives::probe::record` returns what the calling thread did during a closure, per
+  primitive the plan builds, scratch queries and runs (prechecked ones apart) of
+  `GenericBackend` and `NativeBackend`, wherever they are called from, the entries' stack checks,
+  the runs' plan checks, the driver plan builds (`LltPlan`, `LuPlan`) and the team dispatches
+  (`colmat_base::probe`). F1, `crates/colmat-core/tests/probe_counts.rs`, in CI: for LLT and LU
+  (`f64`, `c64`; n = 64, 256, 1024; one thread and a team of 4) the driver plan asks at most 16
+  plans and queries whatever n (5 for LLT, 6 for LU on one thread), the entry checks its stack
+  once, the products and solves below it run prechecked, the plans and queries stay within 3 per
+  run, and the driver's own calls within 5 per panel; it fails on the revision before #96 (1475
+  plans in LLT's query at n = 1024, 3773 stack checks). F2, `probes/f2` (local, not in CI): the
+  time of one call of each primitive at orders 1 to 32, split into plan, scratch query, stack
+  check, run and glue, next to colmat-rs's matching entries, and the drivers' fixed cost
+  predicted as `Σ calls × per-call cost`.
 - `colmat-lapack` (#88; #54 stage 3): the LU factorization with partial pivoting
   (`lu::lu_in_place`, `lu_in_place_scratch`) and its solve (`lu_solve_in_place`,
   `lu_solve_in_place_scratch`), ported from colmat-rs's recursion (`45a5be2`,

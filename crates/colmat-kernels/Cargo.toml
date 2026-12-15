@@ -51,5 +51,7 @@ threadteam = ["std", "colmat-base/threadteam", "colmat-primitives/threadteam"]
 # Records the plans this backend runs (`colmat_primitives::trace`, #59).
 trace-plans = ["std", "colmat-primitives/trace-plans"]
 
+# Counts calls (`colmat_primitives::probe`, #100).
+probe-counters = ["std", "colmat-primitives/probe-counters"]
 [lints]
 workspace = true

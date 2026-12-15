@@ -12,6 +12,7 @@ use colmat_primitives::potrf::{
 	LeafInfo, LeafPlan, NonPositivePivot, Regularization, leaf_scratch,
 	run_leaf,
 };
+use colmat_primitives::probe_hooks::{self as probe, Op};
 use colmat_primitives::split::{TilePlan, split_product};
 use colmat_primitives::swap::{SwapPlan, run_swap};
 use colmat_primitives::trsm::{
@@ -279,6 +280,7 @@ macro_rules! native {
 
 			#[inline]
 			fn gemm_plan(&self, call: GemmCall, par: ParShape) -> GemmPlan {
+				probe::note_plan(Op::Gemm);
 				native_plan::<$ty>(call, par)
 			}
 
@@ -287,6 +289,7 @@ macro_rules! native {
 			/// range and under Miri.
 			#[inline]
 			fn gemm_scratch(&self, plan: &GemmPlan, _: usize) -> ScratchReq {
+				probe::note_scratch(Op::Gemm);
 				plan.scratch
 			}
 
@@ -313,6 +316,7 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
+				probe::note_run(Op::Gemm);
 				native_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack))
 			}
 
@@ -332,6 +336,8 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
+				probe::note_run(Op::Gemm);
+				probe::note_prechecked(Op::Gemm);
 				debug_assert!(
 					stack.can_hold(plan.scratch.caller_backed(plan.tiles.estimate().width))
 				);
@@ -352,6 +358,7 @@ macro_rules! native {
 				alpha: &$ty,
 				par: Par<'_>,
 			) {
+				probe::note_run(Op::Gemm);
 				native_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, None)
 			}
 
@@ -359,12 +366,14 @@ macro_rules! native {
 
 			#[inline]
 			fn gemmt_plan(&self, call: GemmtCall, par: ParShape) -> GemmtPlan {
+				probe::note_plan(Op::Gemmt);
 				native_gemmt_plan::<$ty>(call, par)
 			}
 
 			/// The recursion's products, or the packing memory of one `t4a-private-gemm-x86`
 			/// call per part of the triangle.
 			fn gemmt_scratch(&self, plan: &GemmtPlan) -> ScratchReq {
+				probe::note_scratch(Op::Gemmt);
 				native_gemmt_scratch::<$ty>(plan)
 			}
 
@@ -386,6 +395,8 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
+
+				probe::note_run(Op::Gemmt);
 				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack), false)
 			}
 
@@ -404,6 +415,8 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
+				probe::note_run(Op::Gemmt);
+				probe::note_prechecked(Op::Gemmt);
 				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack), true)
 			}
 
@@ -421,6 +434,7 @@ macro_rules! native {
 				alpha: &$ty,
 				par: Par<'_>,
 			) {
+				probe::note_run(Op::Gemmt);
 				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, None, false)
 			}
 
@@ -430,11 +444,13 @@ macro_rules! native {
 			/// a right-hand side whose column stride aliases L1 sets (§12 row 16).
 			#[inline]
 			fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> SolvePlan {
+				probe::note_plan(Op::Trsm);
 				SolvePlan::new::<$ty>(call, par, native_ns_per_mac::<$ty>(), true)
 			}
 
 			/// The products of the recursion and its staging buffers.
 			fn trsm_scratch(&self, plan: &SolvePlan) -> ScratchReq {
+				probe::note_scratch(Op::Trsm);
 				solve_scratch::<$ty, _>(self, plan)
 			}
 
@@ -452,6 +468,8 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
+
+				probe::note_run(Op::Trsm);
 				plan.check(&tri, &rhs, &par);
 				#[cfg(feature = "trace-plans")]
 				colmat_primitives::trace::note(colmat_primitives::trace::Primitive::Trsm, plan);
@@ -469,6 +487,8 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
+				probe::note_run(Op::Trsm);
+				probe::note_prechecked(Op::Trsm);
 				plan.check(&tri, &rhs, &par);
 				#[cfg(feature = "trace-plans")]
 				colmat_primitives::trace::note(colmat_primitives::trace::Primitive::Trsm, plan);
@@ -481,11 +501,13 @@ macro_rules! native {
 			/// 64 that is not column-major into a buffer of the plan's scratch (colmat-rs#192).
 			#[inline]
 			fn potrf_leaf_plan(&self, call: PotrfLeafCall, par: ParShape) -> LeafPlan {
+				probe::note_plan(Op::PotrfLeaf);
 				LeafPlan::new(call, par, native_ns_per_mac::<$ty>(), true)
 			}
 
 			/// The square roots of the pivots and the staging buffer.
 			fn potrf_leaf_scratch(&self, plan: &LeafPlan) -> ScratchReq {
+				probe::note_scratch(Op::PotrfLeaf);
 				leaf_scratch::<$ty>(plan)
 			}
 
@@ -502,6 +524,8 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) -> Result<LeafInfo, NonPositivePivot> {
+
+				probe::note_run(Op::PotrfLeaf);
 				plan.check(&a, &par);
 				#[cfg(feature = "trace-plans")]
 				colmat_primitives::trace::note(
@@ -517,6 +541,7 @@ macro_rules! native {
 			/// moves bits, and colmat-rs has no other kernel for it.
 			#[inline]
 			fn swap_rows_plan(&self, call: SwapRowsCall, par: ParShape) -> SwapPlan {
+				probe::note_plan(Op::SwapRows);
 				SwapPlan::new(
 					call,
 					par,
@@ -527,6 +552,7 @@ macro_rules! native {
 			/// Empty: a swap moves elements in place.
 			#[inline]
 			fn swap_rows_scratch(&self, _: &SwapPlan) -> ScratchReq {
+				probe::note_scratch(Op::SwapRows);
 				ScratchReq::EMPTY
 			}
 
@@ -543,6 +569,8 @@ macro_rules! native {
 				par: Par<'_>,
 				_: &mut MemStack,
 			) {
+
+				probe::note_run(Op::SwapRows);
 				plan.check(&mat, trans, &par);
 				#[cfg(feature = "trace-plans")]
 				colmat_primitives::trace::note(
@@ -559,11 +587,13 @@ macro_rules! native {
 			/// of the plan's scratch.
 			#[inline]
 			fn lu_leaf_plan(&self, call: LuLeafCall, par: ParShape) -> LuLeafPlan {
+				probe::note_plan(Op::LuLeaf);
 				LuLeafPlan::new(call, par, native_ns_per_mac::<$ty>(), true)
 			}
 
 			/// The staging buffer of a row-major panel.
 			fn lu_leaf_scratch(&self, plan: &LuLeafPlan) -> ScratchReq {
+				probe::note_scratch(Op::LuLeaf);
 				lu_leaf_scratch::<$ty>(plan)
 			}
 
@@ -582,6 +612,8 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) -> usize {
+
+				probe::note_run(Op::LuLeaf);
 				plan.check(&a, start, end, trans, &par);
 				#[cfg(feature = "trace-plans")]
 				colmat_primitives::trace::note(
