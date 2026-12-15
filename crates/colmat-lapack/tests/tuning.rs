@@ -6,11 +6,11 @@
 use colmat_base::{Mat, Par, ParShape};
 use colmat_lapack::cholesky::{
 	LltBlocking, LltPlan, LltRegularization, llt_in_place,
-	llt_in_place_scratch, llt_in_place_scratch_walk,
+	llt_in_place_scratch, llt_in_place_scratch_walk, llt_in_place_with_plan,
 };
 use colmat_lapack::lu::{
 	LuPlan, leaf_width, lu_in_place, lu_in_place_scratch,
-	lu_in_place_scratch_walk,
+	lu_in_place_scratch_walk, lu_in_place_with_plan,
 };
 use colmat_primitives::GenericBackend;
 use colmat_primitives::lu::LuLeafPlan;
@@ -515,5 +515,82 @@ fn tuning_driver_env_vars_end_to_end() {
 			combined.contains(var) && combined.contains(expected_substr),
 			"{var}={bad:?} missing expected diagnostic ({expected_substr}):\n{combined}"
 		);
+	}
+}
+
+#[test]
+fn tuning_reused_plans_reject_a_changed_config_before_writing() {
+	let n = 16usize;
+	let spd = fixed_spd(n);
+	// Build both plans under the default configuration.
+	let (llt_plan, lu_plan) = with_config(TuningConfig::default(), || {
+		(
+			LltPlan::new::<f64, _>(
+				&GenericBackend,
+				n,
+				spd.col_stride(),
+				ParShape::Seq,
+			),
+			LuPlan::new::<f64, _>(
+				&GenericBackend,
+				n,
+				n,
+				spd.col_stride(),
+				ParShape::Seq,
+			),
+		)
+	});
+	let changed = TuningConfig {
+		llt_leaf: NonZeroUsize::new(16),
+		lu_leaf_width: NonZeroUsize::new(16),
+		..TuningConfig::default()
+	};
+
+	let mut a_llt = spd.clone();
+	let mut buf = MemBuffer::new(llt_plan.scratch().caller_backed(1));
+	let panicked =
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			with_config(changed, || {
+				let _ = llt_in_place_with_plan(
+					&GenericBackend,
+					&llt_plan,
+					a_llt.as_mut().as_dyn_stride_mut(),
+					LltRegularization::default(),
+					Par::Seq,
+					MemStack::new(&mut buf),
+				);
+			});
+		}));
+	assert!(panicked.is_err());
+	for j in 0..n {
+		for i in 0..n {
+			assert_eq!(a_llt[(i, j)], spd[(i, j)]);
+		}
+	}
+
+	let general = fixed_general(n, n);
+	let mut a_lu = general.clone();
+	let mut perm = vec![0usize; n];
+	let mut perm_inv = vec![0usize; n];
+	let mut buf = MemBuffer::new(lu_plan.scratch().caller_backed(1));
+	let panicked =
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			with_config(changed, || {
+				let _ = lu_in_place_with_plan(
+					&GenericBackend,
+					&lu_plan,
+					a_lu.as_mut().as_dyn_stride_mut(),
+					&mut perm,
+					&mut perm_inv,
+					Par::Seq,
+					MemStack::new(&mut buf),
+				);
+			});
+		}));
+	assert!(panicked.is_err());
+	for j in 0..n {
+		for i in 0..n {
+			assert_eq!(a_lu[(i, j)], general[(i, j)]);
+		}
 	}
 }

@@ -186,6 +186,8 @@ pub struct LltPlan {
 	col_stride: isize,
 	par: ParShape,
 	blocking: LltBlocking,
+	#[cfg(feature = "tuning")]
+	tuning: colmat_primitives::tuning::TuningConfig,
 	scratch: ScratchReq,
 }
 
@@ -230,6 +232,8 @@ impl LltPlan {
 			col_stride,
 			par,
 			blocking,
+			#[cfg(feature = "tuning")]
+			tuning: colmat_primitives::tuning::current(),
 			scratch,
 		}
 	}
@@ -370,8 +374,9 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 /// # Panics
 ///
 /// When `a` is not `n x n` for the plan's `n`, its row stride is not 1, its column stride is not
-/// the plan's, `par` is not of the plan's shape, or `stack` cannot hold the scratch; before `a`
-/// is written.
+/// the plan's, `par` is not of the plan's shape, `stack` cannot hold the scratch, or (with
+/// `tuning`) the active tuning configuration differs from the one the plan was built with; before
+/// `a` is written.
 pub fn llt_in_place_with_plan<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &LltPlan,
@@ -400,6 +405,11 @@ fn run<T: ComplexField, B: Backend<T>>(
 	par: Par<'_>,
 	stack: &mut MemStack,
 ) -> Result<LltInfo, LltError> {
+	#[cfg(feature = "tuning")]
+	assert!(
+		colmat_primitives::tuning::current() == plan.tuning,
+		"the active tuning configuration differs from the one the LLT plan was built with"
+	);
 	let blocking = plan.blocking;
 	let req = plan.scratch;
 	let width = par.degree().max(1);

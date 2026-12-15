@@ -730,6 +730,16 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 
 	#[inline]
 	fn gemm_plan(&self, call: GemmCall, par: ParShape) -> TilePlan {
+		#[cfg(feature = "tuning")]
+		{
+			use crate::tuning::{GemmKernel, current};
+			if let Some(kernel) = current().gemm {
+				assert!(
+					kernel == GemmKernel::Generic,
+					"gemm kernel '{kernel}' is not supported by GenericBackend (expected: generic)"
+				);
+			}
+		}
 		TilePlan::split(call, par, generic_ns_per_mac::<T>())
 	}
 
@@ -767,6 +777,16 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// The recursion of [`crate::gemmt`] over this backend's product.
 	#[inline]
 	fn gemmt_plan(&self, call: GemmtCall, par: ParShape) -> RecursivePlan {
+		#[cfg(feature = "tuning")]
+		{
+			use crate::tuning::{GemmtKernel, current};
+			if let Some(kernel) = current().gemmt {
+				assert!(
+					kernel == GemmtKernel::Recursive,
+					"gemmt kernel '{kernel}' is not supported by GenericBackend (expected: recursive)"
+				);
+			}
+		}
 		RecursivePlan::new::<T>(call, par, generic_ns_per_mac::<T>())
 	}
 
@@ -819,7 +839,12 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// generic backend is the reference, and stays on the right-hand side it is given.
 	#[inline]
 	fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> SolvePlan {
-		SolvePlan::new::<T>(call, par, generic_ns_per_mac::<T>(), false)
+		#[cfg(feature = "tuning")]
+		let stage = crate::tuning::current().trsm
+			== Some(crate::tuning::TrsmKernel::Staged);
+		#[cfg(not(feature = "tuning"))]
+		let stage = false;
+		SolvePlan::new::<T>(call, par, generic_ns_per_mac::<T>(), stage)
 	}
 
 	/// Empty apart from the depth split of a matrix-vector product of one right-hand side: the
@@ -854,7 +879,20 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// is not column-major runs the scalar kernel on it as it is.
 	#[inline]
 	fn potrf_leaf_plan(&self, call: PotrfLeafCall, par: ParShape) -> LeafPlan {
-		LeafPlan::new(call, par, generic_ns_per_mac::<T>(), false)
+		#[cfg(feature = "tuning")]
+		{
+			LeafPlan::with_forced_kernel(
+				call,
+				par,
+				generic_ns_per_mac::<T>(),
+				false,
+				crate::tuning::current().potrf_leaf,
+			)
+		}
+		#[cfg(not(feature = "tuning"))]
+		{
+			LeafPlan::new(call, par, generic_ns_per_mac::<T>(), false)
+		}
 	}
 
 	/// The square roots of the pivots.
@@ -886,6 +924,8 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// The kernel of [`crate::swap`], at the `lu_swap` rate of `T`.
 	#[inline]
 	fn swap_rows_plan(&self, call: SwapRowsCall, par: ParShape) -> SwapPlan {
+		#[cfg(feature = "tuning")]
+		let _ = crate::tuning::current();
 		SwapPlan::new(
 			call,
 			par,
@@ -924,7 +964,21 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// backend is the reference, and a panel that is not column-major runs on `a` as it is.
 	#[inline]
 	fn lu_leaf_plan(&self, call: LuLeafCall, par: ParShape) -> LuLeafPlan {
-		LuLeafPlan::new(call, par, generic_ns_per_mac::<T>(), false)
+		#[cfg(feature = "tuning")]
+		{
+			LuLeafPlan::with_kernel(
+				call,
+				par,
+				generic_ns_per_mac::<T>(),
+				false,
+				false,
+				crate::tuning::current().lu_leaf,
+			)
+		}
+		#[cfg(not(feature = "tuning"))]
+		{
+			LuLeafPlan::new(call, par, generic_ns_per_mac::<T>(), false)
+		}
 	}
 
 	/// Empty: the plan does not stage.

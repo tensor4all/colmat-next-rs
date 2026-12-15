@@ -887,7 +887,7 @@ pub fn current() -> TuningConfig {
 /// override when `f` returns or unwinds.
 ///
 /// Environment variables apply process-wide across all threads (including team members);
-/// `with_config` is thread-local (like [`crate::trace::record`]), intended for isolated tests
+/// `with_config` is thread-local (like `crate::trace::record`), intended for isolated tests
 /// and single-thread sweeps inside one binary.
 ///
 /// # Panics

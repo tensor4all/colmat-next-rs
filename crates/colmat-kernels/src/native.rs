@@ -74,8 +74,8 @@ use dyn_stack::{MemStack, StackReq};
 /// `71337cdc`, lines 1396-1595, whose calls are ported here; MIT, faer's notice in
 /// `LICENSE-faer`).
 ///
-/// It holds no state yet. The selection tables of #52 (§6) and the `tuning` override (§5.6)
-/// will live in it.
+/// It holds no state: the `tuning` override (§5.6) lives in `colmat_primitives::tuning`, and
+/// the selection tables of #52 (§6) are not built yet.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeBackend;
 

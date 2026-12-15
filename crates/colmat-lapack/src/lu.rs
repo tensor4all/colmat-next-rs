@@ -366,6 +366,8 @@ pub struct LuPlan {
 	lookahead_min_width: usize,
 	/// Whether the recursion may look ahead: off only for the test switch of [`LuParams`].
 	lookahead: bool,
+	#[cfg(feature = "tuning")]
+	tuning: colmat_primitives::tuning::TuningConfig,
 	scratch: ScratchReq,
 }
 
@@ -425,6 +427,8 @@ impl LuPlan {
 			lookahead_panel,
 			lookahead_min_width,
 			lookahead: !params.lookahead_off,
+			#[cfg(feature = "tuning")]
+			tuning: colmat_primitives::tuning::current(),
 			scratch,
 		}
 	}
@@ -843,8 +847,9 @@ pub fn lu_in_place_with<'out, I: Index, T: ComplexField, B: Backend<T>>(
 /// # Panics
 ///
 /// When `a` is not of the plan's shape and column stride, its row stride is not 1, `par` is not
-/// of the plan's shape, `perm` or `perm_inv` does not hold `m` entries, `m` does not fit `I`, or
-/// `stack` cannot hold the scratch; before `a` is written.
+/// of the plan's shape, `perm` or `perm_inv` does not hold `m` entries, `m` does not fit `I`,
+/// `stack` cannot hold the scratch, or (with `tuning`) the active tuning configuration differs
+/// from the one the plan was built with; before `a` is written.
 pub fn lu_in_place_with_plan<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &LuPlan,
@@ -885,6 +890,11 @@ fn run<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	stack: &mut MemStack,
 	params: &LuParams,
 ) -> (LuInfo, PermRef<'out, I>) {
+	#[cfg(feature = "tuning")]
+	assert!(
+		colmat_primitives::tuning::current() == plan.tuning,
+		"the active tuning configuration differs from the one the LU plan was built with"
+	);
 	debug_assert!(plan.lookahead != params.lookahead_off);
 	let (m, n) = (a.nrows(), a.ncols());
 	let req = plan.scratch();

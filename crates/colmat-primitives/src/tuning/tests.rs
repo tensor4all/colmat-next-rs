@@ -214,14 +214,22 @@ fn tuning_rejects_invalid_force_kernel_values() {
 		);
 	}
 
-	for (prim, bad_kern) in [
-		("gemm", "avx512"),
-		("gemm", "GENERIC"),
-		("gemmt", "nano_gemm"),
-		("trsm", "default"),
-		("potrf_leaf", "generic"),
-		("swap_rows", "simd"),
-		("lu_leaf", "generic"),
+	for (prim, bad_kern, accepted) in [
+		(
+			"gemm",
+			"avx512",
+			"generic, nano_gemm, t4a_gemm, x86_avx2, x86_avx512",
+		),
+		(
+			"gemm",
+			"GENERIC",
+			"generic, nano_gemm, t4a_gemm, x86_avx2, x86_avx512",
+		),
+		("gemmt", "nano_gemm", "recursive, x86_avx2, x86_avx512"),
+		("trsm", "default", "staged, in_place"),
+		("potrf_leaf", "generic", "simd, scalar"),
+		("swap_rows", "simd", "default"),
+		("lu_leaf", "generic", "simd, scalar"),
 	] {
 		let input = alloc::format!("{prim}:{bad_kern}");
 		let err = parse_pairs(&[(ENV_FORCE_KERNEL, &input)], X86_AVX512)
@@ -234,7 +242,12 @@ fn tuning_rejects_invalid_force_kernel_values() {
 				kernel: bad_kern.into(),
 			}
 		);
-		assert!(err.to_string().contains(bad_kern));
+		let msg = err.to_string();
+		assert!(msg.contains(bad_kern), "{msg}");
+		assert!(
+			msg.contains(&alloc::format!("expected one of: {accepted}")),
+			"{input}: diagnostic must name the accepted values: {msg}"
+		);
 	}
 
 	assert_eq!(
@@ -602,4 +615,48 @@ fn tuning_potrf_and_lu_leaf_plans_record_forced_kernel() {
 	assert_eq!(lu_simd.kernel(), LuLeafKernel::Simd);
 	assert_eq!(lu_scalar.kernel(), LuLeafKernel::Scalar);
 	assert_eq!(lu_cplx.kernel(), LuLeafKernel::Scalar);
+}
+
+#[test]
+fn tuning_generic_backend_honors_leaf_overrides_and_rejects_other_gemm() {
+	use crate::GenericBackend;
+	use crate::backend::{Backend, GemmCall, LuLeafCall, PotrfLeafCall};
+	use colmat_base::ParShape;
+
+	let potrf_call = PotrfLeafCall::new(8, 1, 8);
+	let lu_call = LuLeafCall::new(16, 8, 0, 8, 16, 1);
+	let scalar_cfg = TuningConfig {
+		potrf_leaf: Some(PotrfLeafKernel::Scalar),
+		lu_leaf: Some(LuLeafKernel::Scalar),
+		..TuningConfig::default()
+	};
+	with_config(scalar_cfg, || {
+		let potrf = <GenericBackend as Backend<f64>>::potrf_leaf_plan(
+			&GenericBackend,
+			potrf_call,
+			ParShape::Seq,
+		);
+		assert_eq!(potrf.kernel(), PotrfLeafKernel::Scalar);
+		let lu = <GenericBackend as Backend<f64>>::lu_leaf_plan(
+			&GenericBackend,
+			lu_call,
+			ParShape::Seq,
+		);
+		assert_eq!(lu.kernel(), LuLeafKernel::Scalar);
+	});
+
+	let bad = TuningConfig {
+		gemm: Some(GemmKernel::T4aGemm),
+		..TuningConfig::default()
+	};
+	let panicked = std::panic::catch_unwind(|| {
+		with_config(bad, || {
+			let _ = <GenericBackend as Backend<f64>>::gemm_plan(
+				&GenericBackend,
+				GemmCall::new(4, 4, 4),
+				ParShape::Seq,
+			);
+		});
+	});
+	assert!(panicked.is_err());
 }
