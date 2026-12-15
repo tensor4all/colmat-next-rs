@@ -5,9 +5,9 @@
 
 use colmat_base::{Mat, Par, ParShape};
 use colmat_lapack::lu::{
-	LuInfo, LuParams, leaf_width, lu_in_place, lu_in_place_scratch,
-	lu_in_place_scratch_with, lu_in_place_with, lu_solve_in_place,
-	lu_solve_in_place_scratch,
+	LuInfo, LuParams, LuPlan, leaf_width, lu_in_place, lu_in_place_scratch,
+	lu_in_place_scratch_with, lu_in_place_with, lu_in_place_with_plan,
+	lu_solve_in_place, lu_solve_in_place_scratch,
 };
 use colmat_primitives::Backend;
 use colmat_primitives::conformance::{Rng, Scalar, abs};
@@ -562,4 +562,143 @@ pub fn scratch_bound_holds_the_walk<T: Scalar, B: Backend<T>>(backend: &B) {
 			}
 		}
 	}
+}
+
+/// [`lu_in_place_with_plan`] (#83, step 3 (c)): one plan, made once, factors two matrices of its
+/// shape, column stride and parallelism, each with the info, the bits and the permutation of
+/// [`lu_in_place`]; square, tall and wide, on `Par::Seq` and, with `threadteam`, a team of 4.
+#[track_caller]
+pub fn with_plan_matches_the_entry<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(0x1a07);
+	let widths: &[usize] = if cfg!(feature = "threadteam") {
+		&[1, 4]
+	} else {
+		&[1]
+	};
+	for (m, n) in [
+		(0usize, 0usize),
+		(1, 1),
+		(33, 33),
+		(65, 40),
+		(40, 65),
+		(129, 129),
+		(257, 257),
+	] {
+		let values = [random::<T>(&mut rng, m, n), random::<T>(&mut rng, m, n)];
+		for &width in widths {
+			let expected = values.each_ref().map(|v| factor(backend, v, width));
+			let got = on_width(width, |mut par| {
+				let cs = values[0].col_stride();
+				let plan = LuPlan::new::<T, B>(backend, m, n, cs, par.shape());
+				let mut buf =
+					MemBuffer::new(plan.scratch().caller_backed(par.degree()));
+				values.each_ref().map(|v| {
+					let mut lu = v.clone();
+					assert!(lu.col_stride() == cs);
+					let mut perm = vec![0u32; m];
+					let mut perm_inv = vec![0u32; m];
+					let (info, _) = lu_in_place_with_plan(
+						backend,
+						&plan,
+						lu.as_mut().as_dyn_stride_mut(),
+						&mut perm,
+						&mut perm_inv,
+						par.reborrow(),
+						MemStack::new(&mut buf),
+					);
+					Factor {
+						info,
+						lu,
+						perm,
+						perm_inv,
+					}
+				})
+			});
+			for (i, (f, e)) in got.iter().zip(&expected).enumerate() {
+				let ctx = format!("{name} {m}x{n} on {width}, matrix {i}");
+				assert!(
+					f.info.transposition_count == e.info.transposition_count,
+					"{ctx}: the transposition count differs from the entry's"
+				);
+				assert!(
+					bits(&f.lu) == bits(&e.lu),
+					"{ctx}: the bits differ from the entry's"
+				);
+				assert!(
+					f.perm == e.perm && f.perm_inv == e.perm_inv,
+					"{ctx}: the permutation differs from the entry's"
+				);
+			}
+		}
+	}
+}
+
+/// [`lu_in_place_with_plan`] panics before `a` is written when the plan is for another shape,
+/// another column stride or, with `threadteam`, another parallelism.
+#[track_caller]
+pub fn with_plan_rejects_another_plan<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(0x1a08);
+	let n = 40;
+	let values = random::<T>(&mut rng, n, n);
+	let cs = values.col_stride();
+	let attempt = |plan: &LuPlan, width: usize| {
+		let mut a = values.clone();
+		let mut perm = vec![0u32; n];
+		let mut perm_inv = vec![0u32; n];
+		let mut buf = MemBuffer::new(
+			plan.scratch().caller_backed(width).or(
+				lu_in_place_scratch::<T, B>(backend, n, n, cs, ParShape::Seq)
+					.caller_backed(width),
+			),
+		);
+		let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			on_width(width, |par| {
+				lu_in_place_with_plan(
+					backend,
+					plan,
+					a.as_mut().as_dyn_stride_mut(),
+					&mut perm,
+					&mut perm_inv,
+					par,
+					MemStack::new(&mut buf),
+				);
+			})
+		}));
+		(r.is_err(), bits(&a) == bits(&values))
+	};
+	let cases = [
+		(
+			"row count",
+			LuPlan::new::<T, B>(backend, n + 1, n, cs, ParShape::Seq),
+		),
+		(
+			"column count",
+			LuPlan::new::<T, B>(backend, n, n + 1, cs, ParShape::Seq),
+		),
+		(
+			"column stride",
+			LuPlan::new::<T, B>(backend, n, n, cs + 1, ParShape::Seq),
+		),
+	];
+	for (what, plan) in cases {
+		assert!(
+			attempt(&plan, 1) == (true, true),
+			"{name}: a plan of another {what} was taken, or a was written"
+		);
+	}
+	#[cfg(feature = "threadteam")]
+	{
+		let plan = LuPlan::new::<T, B>(backend, n, n, cs, ParShape::Seq);
+		assert!(
+			attempt(&plan, 2) == (true, true),
+			"{name}: a Seq plan was taken on a team, or a was written"
+		);
+	}
+	let plan = LuPlan::new::<T, B>(backend, n, n, cs, ParShape::Seq);
+	assert!(
+		attempt(&plan, 1) == (false, false),
+		"{name}: the right plan did not factor"
+	);
 }
