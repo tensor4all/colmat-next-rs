@@ -25,6 +25,15 @@ All notable changes are recorded here. The format follows
   (`Primitive::Llt` recording `LltPlan`, `Primitive::Lu` recording `LuPlan` with `leaf_width`,
   `lookahead_panel` and `lookahead_min_width`), and `LeafPlan`/`LuLeafPlan` record their active
   kernel under `tuning` so every overridden value that ran is visible in `trace-plans`.
+- `colmat-lapack` (#83, step 3 (c), proposed in this trial): `llt_in_place_with_plan` and
+  `lu_in_place_with_plan` factor on an `LltPlan` / `LuPlan` the caller built once, for many
+  matrices of one shape, column stride and parallelism; the plan and its scratch bound are not
+  rebuilt at every call. They panic before `a` is written when `a`, its column stride or `par`
+  is not the plan's, and give the bits of `llt_in_place` / `lu_in_place`, which now build their
+  plan and run the same code. `LuPlan` records whether the recursion may look ahead. Measured on
+  an Apple M1 Pro on `Par::Seq`, the plan built outside the timed region: 5–8 % less time for LU
+  `f64` at orders 16 and 32, 1–2 % at 64, 2 % for LLT `f64` at 64, nothing measurable from 128
+  up. This is not enough to reach #83's ±5 % against colmat-rs at those orders.
 - `colmat-lapack` (#88; #54 stage 3): the LU factorization with partial pivoting
   (`lu::lu_in_place`, `lu_in_place_scratch`) and its solve (`lu_solve_in_place`,
   `lu_solve_in_place_scratch`), ported from colmat-rs's recursion (`45a5be2`,

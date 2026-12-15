@@ -5,8 +5,9 @@
 
 use colmat_base::{Mat, Par, ParShape};
 use colmat_lapack::cholesky::{
-	LltBlocking, LltError, LltInfo, llt_in_place, llt_in_place_scratch,
-	llt_solve_in_place, llt_solve_in_place_scratch,
+	LltBlocking, LltError, LltInfo, LltPlan, llt_in_place,
+	llt_in_place_scratch, llt_in_place_with_plan, llt_solve_in_place,
+	llt_solve_in_place_scratch,
 };
 use colmat_primitives::Backend;
 use colmat_primitives::conformance::{
@@ -485,4 +486,130 @@ pub fn scratch_bound_holds_the_walk<T: Scalar, B: Backend<T>>(backend: &B) {
 			}
 		}
 	}
+}
+
+/// The bits of the lower triangle of `l`.
+fn lower_bits<T: Scalar>(l: &Mat<T>) -> Vec<(u64, u64)> {
+	let n = l.nrows();
+	(0..n)
+		.flat_map(|j| (j..n).map(move |i| (i, j)))
+		.map(|(i, j)| {
+			let (re, im) = l[(i, j)].to_parts();
+			(re.to_bits(), im.to_bits())
+		})
+		.collect()
+}
+
+/// [`llt_in_place_with_plan`] (#83, step 3 (c)): one plan, made once, factors two matrices of
+/// its order, column stride and parallelism, each with the result and the bits of
+/// [`llt_in_place`]; on `Par::Seq` and, with `threadteam`, a team of 4.
+#[track_caller]
+pub fn with_plan_matches_the_entry<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(0xc407);
+	let widths: &[usize] = if cfg!(feature = "threadteam") {
+		&[1, 4]
+	} else {
+		&[1]
+	};
+	for n in [0usize, 1, 33, 65, 129, 257] {
+		let values = [hermitian::<T>(&mut rng, n), hermitian::<T>(&mut rng, n)];
+		for &width in widths {
+			let expected = values.each_ref().map(|v| {
+				factor(backend, v, false, width, &Regularization::default())
+			});
+			let got = on_width(width, |mut par| {
+				let cs = values[0].col_stride();
+				let plan = LltPlan::new::<T, B>(backend, n, cs, par.shape());
+				let mut buf =
+					MemBuffer::new(plan.scratch().caller_backed(par.degree()));
+				values.each_ref().map(|v| {
+					let mut a = v.clone();
+					assert!(a.col_stride() == cs);
+					let r = llt_in_place_with_plan(
+						backend,
+						&plan,
+						a.as_mut().as_dyn_stride_mut(),
+						Regularization::default(),
+						par.reborrow(),
+						MemStack::new(&mut buf),
+					);
+					(r, a)
+				})
+			});
+			for (i, ((r, l), (er, el))) in got.iter().zip(&expected).enumerate()
+			{
+				let ctx = format!("{name} {n} on {width}, matrix {i}");
+				assert!(r == er, "{ctx}: {r:?}, the entry gave {er:?}");
+				assert!(
+					lower_bits(l) == lower_bits(el),
+					"{ctx}: the bits differ from the entry's"
+				);
+			}
+		}
+	}
+}
+
+/// [`llt_in_place_with_plan`] panics before `a` is written when the plan is for another order,
+/// another column stride or, with `threadteam`, another parallelism.
+#[track_caller]
+pub fn with_plan_rejects_another_plan<T: Scalar, B: Backend<T>>(backend: &B) {
+	let name = core::any::type_name::<T>();
+	let mut rng = Rng(0xc408);
+	let n = 40;
+	let values = hermitian::<T>(&mut rng, n);
+	let cs = values.col_stride();
+	let attempt = |plan: &LltPlan, width: usize| {
+		let mut a = values.clone();
+		let mut buf = MemBuffer::new(
+			plan.scratch().caller_backed(width).or(
+				llt_in_place_scratch::<T, B>(backend, n, cs, ParShape::Seq)
+					.caller_backed(width),
+			),
+		);
+		let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			on_width(width, |par| {
+				llt_in_place_with_plan(
+					backend,
+					plan,
+					a.as_mut().as_dyn_stride_mut(),
+					Regularization::default(),
+					par,
+					MemStack::new(&mut buf),
+				)
+			})
+		}));
+		(r.is_err(), lower_bits(&a) == lower_bits(&values))
+	};
+	let cases = [
+		(
+			"order",
+			LltPlan::new::<T, B>(backend, n + 1, cs, ParShape::Seq),
+			1,
+		),
+		(
+			"column stride",
+			LltPlan::new::<T, B>(backend, n, cs + 1, ParShape::Seq),
+			1,
+		),
+	];
+	for (what, plan, width) in cases {
+		assert!(
+			attempt(&plan, width) == (true, true),
+			"{name}: a plan of another {what} was taken, or a was written"
+		);
+	}
+	#[cfg(feature = "threadteam")]
+	{
+		let plan = LltPlan::new::<T, B>(backend, n, cs, ParShape::Seq);
+		assert!(
+			attempt(&plan, 2) == (true, true),
+			"{name}: a Seq plan was taken on a team, or a was written"
+		);
+	}
+	let plan = LltPlan::new::<T, B>(backend, n, cs, ParShape::Seq);
+	assert!(
+		attempt(&plan, 1) == (false, false),
+		"{name}: the right plan did not factor"
+	);
 }

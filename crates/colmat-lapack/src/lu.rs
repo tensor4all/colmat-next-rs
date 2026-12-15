@@ -20,6 +20,10 @@
 //! facade. Rank truncation (colmat-rs's `max_rank`, `abs_tol`, `rel_tol`) is left for a later
 //! issue (the maintainer on #88), so [`LuInfo`] holds the transposition count only.
 //!
+//! A caller that factors many matrices of one shape, column stride and parallelism can build
+//! the [`LuPlan`] once and pass it to [`lu_in_place_with_plan`], which skips the plan and its scratch bound
+//! at every call and gives the bits of [`lu_in_place`] (#83, step 3 (c), proposed in this trial).
+//!
 //! It is colmat-rs's recursion (`lu_in_place_recursion_imp`), over the first `min(m, n)` columns:
 //!
 //! - **A leaf**, a node of at most [`leaf_width`] columns (8 for `f64` and `c64`, 16 otherwise),
@@ -360,6 +364,8 @@ pub struct LuPlan {
 	leaf: usize,
 	lookahead_panel: usize,
 	lookahead_min_width: usize,
+	/// Whether the recursion may look ahead: off only for the test switch of [`LuParams`].
+	lookahead: bool,
 	scratch: ScratchReq,
 }
 
@@ -418,6 +424,7 @@ impl LuPlan {
 			leaf,
 			lookahead_panel,
 			lookahead_min_width,
+			lookahead: !params.lookahead_off,
 			scratch,
 		}
 	}
@@ -824,6 +831,62 @@ pub fn lu_in_place_with<'out, I: Index, T: ComplexField, B: Backend<T>>(
 		par.shape(),
 		params,
 	);
+	run(backend, &plan, a, perm, perm_inv, par, stack, params)
+}
+
+/// [`lu_in_place`] on a plan the caller has built with [`LuPlan::new`]: for a caller that
+/// factors many matrices of one shape, column stride and parallelism, the plan and its scratch
+/// bound are made once instead of at every call (#83, step 3 (c), proposed in this trial). The
+/// stack holds [`LuPlan::scratch`] caller-backed on the degree of `par`. The result is that of
+/// [`lu_in_place`], bit for bit.
+///
+/// # Panics
+///
+/// When `a` is not of the plan's shape and column stride, its row stride is not 1, `par` is not
+/// of the plan's shape, `perm` or `perm_inv` does not hold `m` entries, `m` does not fit `I`, or
+/// `stack` cannot hold the scratch; before `a` is written.
+pub fn lu_in_place_with_plan<'out, I: Index, T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &LuPlan,
+	a: MatMut<'_, T, usize, usize>,
+	perm: &'out mut [I],
+	perm_inv: &'out mut [I],
+	par: Par<'_>,
+	stack: &mut MemStack,
+) -> (LuInfo, PermRef<'out, I>) {
+	let m = a.nrows();
+	equator::assert!(all(
+		m == plan.nrows,
+		a.ncols() == plan.ncols,
+		a.row_stride() == 1,
+		a.col_stride() == plan.col_stride,
+		par.shape() == plan.par,
+		perm.len() == m,
+		perm_inv.len() == m,
+		m <= I::Signed::MAX.zx(),
+	));
+	let params = LuParams {
+		lookahead_off: !plan.lookahead,
+		..LuParams::default()
+	};
+	run(backend, plan, a, perm, perm_inv, par, stack, &params)
+}
+
+/// The factorization on a plan of `a`'s shape and column stride, of `par`'s shape and of
+/// `params`, with `perm` and `perm_inv` checked by the caller; the stack is checked here.
+#[allow(clippy::too_many_arguments)]
+fn run<'out, I: Index, T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &LuPlan,
+	a: MatMut<'_, T, usize, usize>,
+	perm: &'out mut [I],
+	perm_inv: &'out mut [I],
+	par: Par<'_>,
+	stack: &mut MemStack,
+	params: &LuParams,
+) -> (LuInfo, PermRef<'out, I>) {
+	debug_assert!(plan.lookahead != params.lookahead_off);
+	let (m, n) = (a.nrows(), a.ncols());
 	let req = plan.scratch();
 	// the bound holds what the recursion lays out (#83); the walk is the old query
 	debug_assert!(req.holds(&lu_in_place_scratch_walk::<T, B>(
@@ -839,7 +902,7 @@ pub fn lu_in_place_with<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	#[cfg(feature = "trace-plans")]
 	colmat_primitives::trace::note(
 		colmat_primitives::trace::Primitive::Lu,
-		&plan,
+		plan,
 	);
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);

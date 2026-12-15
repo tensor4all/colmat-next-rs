@@ -21,6 +21,10 @@
 //! owned factor of the facade (the maintainer on #75). The caller copies it into a column-major
 //! buffer.
 //!
+//! A caller that factors many matrices of one shape, column stride and parallelism can build
+//! the [`LltPlan`] once and pass it to [`llt_in_place_with_plan`], which skips the plan and its scratch bound
+//! at every call and gives the bits of [`llt_in_place`] (#83, step 3 (c), proposed in this trial).
+//!
 //! It is colmat-rs's right-looking recursion (`cholesky_recursion_right_looking`), which
 //! colmat-rs's LLT runs (its left-looking branch is switched off, `true ||`):
 //!
@@ -354,6 +358,48 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 	let n = a.nrows();
 	equator::assert!(all(a.ncols() == n, a.row_stride() == 1));
 	let plan = LltPlan::new::<T, B>(backend, n, a.col_stride(), par.shape());
+	run(backend, &plan, a, regularization, par, stack)
+}
+
+/// [`llt_in_place`] on a plan the caller has built with [`LltPlan::new`]: for a caller that
+/// factors many matrices of one order, column stride and parallelism, the plan and its scratch
+/// bound are made once instead of at every call (#83, step 3 (c), proposed in this trial). The
+/// stack holds [`LltPlan::scratch`] caller-backed on the degree of `par`. The result is that of
+/// [`llt_in_place`], bit for bit.
+///
+/// # Panics
+///
+/// When `a` is not `n x n` for the plan's `n`, its row stride is not 1, its column stride is not
+/// the plan's, `par` is not of the plan's shape, or `stack` cannot hold the scratch; before `a`
+/// is written.
+pub fn llt_in_place_with_plan<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &LltPlan,
+	a: MatMut<'_, T, usize, usize>,
+	regularization: Regularization<T::Real>,
+	par: Par<'_>,
+	stack: &mut MemStack,
+) -> Result<LltInfo, LltError> {
+	equator::assert!(all(
+		a.nrows() == plan.n,
+		a.ncols() == plan.n,
+		a.row_stride() == 1,
+		a.col_stride() == plan.col_stride,
+		par.shape() == plan.par,
+	));
+	run(backend, plan, a, regularization, par, stack)
+}
+
+/// The factorization on a plan of `a`'s order and column stride and of `par`'s shape, checked
+/// by the caller; the stack is checked here.
+fn run<T: ComplexField, B: Backend<T>>(
+	backend: &B,
+	plan: &LltPlan,
+	a: MatMut<'_, T, usize, usize>,
+	regularization: Regularization<T::Real>,
+	par: Par<'_>,
+	stack: &mut MemStack,
+) -> Result<LltInfo, LltError> {
 	let blocking = plan.blocking;
 	let req = plan.scratch;
 	let width = par.degree().max(1);
@@ -361,7 +407,7 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 	#[cfg(feature = "trace-plans")]
 	colmat_primitives::trace::note(
 		colmat_primitives::trace::Primitive::Llt,
-		&plan,
+		plan,
 	);
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);
@@ -369,7 +415,7 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 		backend,
 		a,
 		blocking.block,
-		&plan,
+		plan,
 		&regularization,
 		par,
 		stack,
