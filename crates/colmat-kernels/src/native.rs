@@ -430,7 +430,14 @@ macro_rules! native {
 			/// a right-hand side whose column stride aliases L1 sets (§12 row 16).
 			#[inline]
 			fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> SolvePlan {
-				SolvePlan::new::<$ty>(call, par, native_ns_per_mac::<$ty>(), true)
+				#[cfg(feature = "tuning")]
+				let stage = match colmat_primitives::tuning::current().trsm {
+					Some(colmat_primitives::tuning::TrsmKernel::InPlace) => false,
+					Some(colmat_primitives::tuning::TrsmKernel::Staged) | None => true,
+				};
+				#[cfg(not(feature = "tuning"))]
+				let stage = true;
+				SolvePlan::new::<$ty>(call, par, native_ns_per_mac::<$ty>(), stage)
 			}
 
 			/// The products of the recursion and its staging buffers.
@@ -481,7 +488,20 @@ macro_rules! native {
 			/// 64 that is not column-major into a buffer of the plan's scratch (colmat-rs#192).
 			#[inline]
 			fn potrf_leaf_plan(&self, call: PotrfLeafCall, par: ParShape) -> LeafPlan {
-				LeafPlan::new(call, par, native_ns_per_mac::<$ty>(), true)
+				#[cfg(feature = "tuning")]
+				{
+					LeafPlan::with_forced_kernel(
+						call,
+						par,
+						native_ns_per_mac::<$ty>(),
+						true,
+						colmat_primitives::tuning::current().potrf_leaf,
+					)
+				}
+				#[cfg(not(feature = "tuning"))]
+				{
+					LeafPlan::new(call, par, native_ns_per_mac::<$ty>(), true)
+				}
 			}
 
 			/// The square roots of the pivots and the staging buffer.
@@ -517,6 +537,8 @@ macro_rules! native {
 			/// moves bits, and colmat-rs has no other kernel for it.
 			#[inline]
 			fn swap_rows_plan(&self, call: SwapRowsCall, par: ParShape) -> SwapPlan {
+				#[cfg(feature = "tuning")]
+				let _ = colmat_primitives::tuning::current();
 				SwapPlan::new(
 					call,
 					par,
@@ -559,7 +581,21 @@ macro_rules! native {
 			/// of the plan's scratch.
 			#[inline]
 			fn lu_leaf_plan(&self, call: LuLeafCall, par: ParShape) -> LuLeafPlan {
-				LuLeafPlan::new(call, par, native_ns_per_mac::<$ty>(), true)
+				#[cfg(feature = "tuning")]
+				{
+					LuLeafPlan::with_kernel(
+						call,
+						par,
+						native_ns_per_mac::<$ty>(),
+						true,
+						<$ty as lu::ColMajorLeaf>::HAS_SIMD,
+						colmat_primitives::tuning::current().lu_leaf,
+					)
+				}
+				#[cfg(not(feature = "tuning"))]
+				{
+					LuLeafPlan::new(call, par, native_ns_per_mac::<$ty>(), true)
+				}
 			}
 
 			/// The staging buffer of a row-major panel.
@@ -588,6 +624,21 @@ macro_rules! native {
 					colmat_primitives::trace::Primitive::LuLeaf,
 					plan,
 				);
+				#[cfg(feature = "tuning")]
+				let col_major: fn(
+					MatMut<'_, $ty, usize, usize, colmat_base::ContiguousFwd>,
+					usize,
+					usize,
+					&mut [usize],
+				) -> usize = if plan.kernel()
+					== colmat_primitives::tuning::LuLeafKernel::Scalar
+				{
+					lu::scalar_col_major_leaf::<$ty>
+				} else {
+					<$ty as lu::ColMajorLeaf>::col_major_leaf
+				};
+				#[cfg(not(feature = "tuning"))]
+				let col_major = <$ty as lu::ColMajorLeaf>::col_major_leaf;
 				run_lu_leaf(
 					plan,
 					a,
@@ -595,7 +646,7 @@ macro_rules! native {
 					end,
 					trans,
 					stack,
-					<$ty as lu::ColMajorLeaf>::col_major_leaf,
+					col_major,
 				)
 			}
 		}
@@ -656,6 +707,10 @@ macro_rules! native {
 /// width the product pays for.
 fn native_plan<T: Native>(call: GemmCall, par: ParShape) -> GemmPlan {
 	let ns = native_ns_per_mac::<T>();
+	#[cfg(feature = "tuning")]
+	if let Some(forced) = colmat_primitives::tuning::current().gemm {
+		return forced_gemm_plan::<T>(forced, call, par, ns);
+	}
 	if cfg!(miri) {
 		return GemmPlan {
 			path: GemmPath::Generic,
@@ -681,6 +736,71 @@ fn native_plan<T: Native>(call: GemmCall, par: ParShape) -> GemmPlan {
 		path,
 		tiles: TilePlan::split(call, par, ns),
 		scratch: native_scratch::<T>(path, call),
+	}
+}
+
+/// [`native_plan`] with a forced kernel override from `COLMAT_FORCE_KERNEL` (`tuning` feature).
+#[cfg(feature = "tuning")]
+fn forced_gemm_plan<T: Native>(
+	forced: colmat_primitives::tuning::GemmKernel,
+	call: GemmCall,
+	par: ParShape,
+	ns: f64,
+) -> GemmPlan {
+	use colmat_primitives::tuning::GemmKernel;
+	match forced {
+		GemmKernel::Generic => GemmPlan {
+			path: GemmPath::Generic,
+			tiles: TilePlan::split(call, par, generic_ns_per_mac::<T>()),
+			scratch: ScratchReq::EMPTY,
+		},
+		GemmKernel::NanoGemm => {
+			if cfg!(miri) {
+				panic!("gemm:nano_gemm cannot run under Miri");
+			}
+			GemmPlan {
+				path: GemmPath::NanoGemm,
+				tiles: TilePlan::single(call, par, ns),
+				scratch: ScratchReq::EMPTY,
+			}
+		},
+		GemmKernel::T4aGemm => {
+			if cfg!(miri) {
+				panic!("gemm:t4a_gemm cannot run under Miri");
+			}
+			let _ = colmat_base::host::info();
+			GemmPlan {
+				path: GemmPath::T4aGemm,
+				tiles: TilePlan::split(call, par, ns),
+				scratch: native_scratch::<T>(GemmPath::T4aGemm, call),
+			}
+		},
+		GemmKernel::X86Avx2 => {
+			let host = colmat_base::host::info();
+			assert!(
+				cfg!(all(target_arch = "x86_64", feature = "std"))
+					&& !cfg!(miri) && host.avx2_fma,
+				"gemm:x86_avx2 is not supported on this host",
+			);
+			GemmPlan {
+				path: GemmPath::X86Avx2,
+				tiles: TilePlan::split(call, par, ns),
+				scratch: native_scratch::<T>(GemmPath::X86Avx2, call),
+			}
+		},
+		GemmKernel::X86Avx512 => {
+			let host = colmat_base::host::info();
+			assert!(
+				cfg!(all(target_arch = "x86_64", feature = "std"))
+					&& !cfg!(miri) && host.avx512f,
+				"gemm:x86_avx512 is not supported on this host",
+			);
+			GemmPlan {
+				path: GemmPath::X86Avx512,
+				tiles: TilePlan::split(call, par, ns),
+				scratch: native_scratch::<T>(GemmPath::X86Avx512, call),
+			}
+		},
 	}
 }
 
@@ -849,6 +969,10 @@ fn native_run<T: Native>(
 fn native_gemmt_plan<T: Native>(call: GemmtCall, par: ParShape) -> GemmtPlan {
 	let recursive =
 		RecursivePlan::new::<T>(call, par, native_ns_per_mac::<T>());
+	#[cfg(feature = "tuning")]
+	if let Some(forced) = colmat_primitives::tuning::current().gemmt {
+		return forced_gemmt_plan::<T>(forced, call, par, recursive);
+	}
 	#[allow(unused_mut)]
 	let mut plan = GemmtPlan {
 		path: GemmtPath::Recursive,
@@ -869,6 +993,59 @@ fn native_gemmt_plan<T: Native>(call: GemmtCall, par: ParShape) -> GemmtPlan {
 		}
 	}
 	plan
+}
+
+/// [`native_gemmt_plan`] with a forced kernel override from `COLMAT_FORCE_KERNEL`
+/// (`tuning` feature).
+#[cfg(feature = "tuning")]
+fn forced_gemmt_plan<T: Native>(
+	forced: colmat_primitives::tuning::GemmtKernel,
+	call: GemmtCall,
+	par: ParShape,
+	recursive: RecursivePlan,
+) -> GemmtPlan {
+	use colmat_primitives::tuning::GemmtKernel;
+	match forced {
+		GemmtKernel::Recursive => GemmtPlan {
+			path: GemmtPath::Recursive,
+			recursive,
+			parts: 1,
+		},
+		GemmtKernel::X86Avx2 | GemmtKernel::X86Avx512 => {
+			#[cfg(all(target_arch = "x86_64", feature = "std"))]
+			{
+				let host = colmat_base::host::info();
+				let (path, supported) = match forced {
+					GemmtKernel::X86Avx2 => {
+						(GemmtPath::X86Avx2, !cfg!(miri) && host.avx2_fma)
+					},
+					GemmtKernel::X86Avx512 => {
+						(GemmtPath::X86Avx512, !cfg!(miri) && host.avx512f)
+					},
+					GemmtKernel::Recursive => unreachable!(),
+				};
+				assert!(
+					supported,
+					"gemmt:{} is not supported on this host",
+					forced.as_str(),
+				);
+				let (m, n) = x86_gemmt_dims(call);
+				GemmtPlan {
+					path,
+					recursive,
+					parts: x86_gemmt_parts::<T>(par, m, n, call.k),
+				}
+			}
+			#[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+			{
+				let _ = (call, par, recursive);
+				panic!(
+					"gemmt:{} is not supported on this target",
+					forced.as_str(),
+				);
+			}
+		},
+	}
 }
 
 /// The rows and columns the x86-64 kernel computes into: `dst` without its first row for a

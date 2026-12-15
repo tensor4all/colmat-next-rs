@@ -40,6 +40,11 @@ use reborrow::*;
 /// (the contract of [`colmat_primitives::lu`]); returns the number of transpositions that are not
 /// the identity.
 pub(crate) trait ColMajorLeaf: ComplexField {
+	/// Whether this scalar uses a SIMD column-major leaf (true for `f32` and `f64`, false for
+	/// complex types).
+	#[cfg(feature = "tuning")]
+	const HAS_SIMD: bool;
+
 	fn col_major_leaf(
 		a: MatMut<'_, Self, usize, usize, ContiguousFwd>,
 		start: usize,
@@ -48,7 +53,21 @@ pub(crate) trait ColMajorLeaf: ComplexField {
 	) -> usize;
 }
 
+#[cfg(feature = "tuning")]
+#[inline]
+pub(crate) fn scalar_col_major_leaf<T: ComplexField>(
+	a: MatMut<'_, T, usize, usize, ContiguousFwd>,
+	start: usize,
+	end: usize,
+	trans: &mut [usize],
+) -> usize {
+	scalar_leaf(a.as_dyn_stride_mut(), start, end, trans)
+}
+
 impl ColMajorLeaf for c64 {
+	#[cfg(feature = "tuning")]
+	const HAS_SIMD: bool = false;
+
 	#[inline]
 	fn col_major_leaf(
 		a: MatMut<'_, Self, usize, usize, ContiguousFwd>,
@@ -61,6 +80,9 @@ impl ColMajorLeaf for c64 {
 }
 
 impl ColMajorLeaf for c32 {
+	#[cfg(feature = "tuning")]
+	const HAS_SIMD: bool = false;
+
 	#[inline]
 	fn col_major_leaf(
 		a: MatMut<'_, Self, usize, usize, ContiguousFwd>,
@@ -75,6 +97,9 @@ impl ColMajorLeaf for c32 {
 macro_rules! simd_leaf {
 	($ty:ty, $index:ty) => {
 		impl ColMajorLeaf for $ty {
+			#[cfg(feature = "tuning")]
+			const HAS_SIMD: bool = true;
+
 			#[inline]
 			fn col_major_leaf(
 				a: MatMut<'_, Self, usize, usize, ContiguousFwd>,

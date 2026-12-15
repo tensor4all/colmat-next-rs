@@ -26,6 +26,10 @@ default = ["std", "threadteam"]
 std = ["colmat-traits/std", "colmat-base/std", "colmat-primitives/std", "dyn-stack/std"]
 # The parallel route of `colmat-base` (#20).
 threadteam = ["std", "colmat-base/threadteam", "colmat-primitives/threadteam"]
+# Records the driver plans (`LltPlan`, `LuPlan`) in `colmat_primitives::trace` (#101).
+trace-plans = ["std", "colmat-primitives/trace-plans"]
+# Run-time overrides for the §11.11 driver constants (`colmat_primitives::tuning`, #101).
+tuning = ["std", "colmat-primitives/tuning"]
 
 [lints]
 workspace = true

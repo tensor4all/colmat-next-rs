@@ -133,8 +133,11 @@ impl LltBlocking {
 	/// colmat-rs's blocking for `T`: leaves of 32 and blocks of 64 when the real type is 8 bytes
 	/// (`f64`, `c64`; colmat-rs#192), leaves of 64 and blocks of 128 otherwise (colmat-rs's LDLT
 	/// defaults, which its LLT keeps for the other scalars).
+	///
+	/// With the `tuning` feature (#101), `COLMAT_LLT_LEAF` and `COLMAT_LLT_BLOCK` override
+	/// `leaf` and `block` respectively; when unset, the defaults above apply unchanged.
 	pub fn of<T: ComplexField>() -> Self {
-		if core::mem::size_of::<T::Real>() == 8 {
+		let default = if core::mem::size_of::<T::Real>() == 8 {
 			Self {
 				leaf: 32,
 				block: 64,
@@ -144,7 +147,21 @@ impl LltBlocking {
 				leaf: 64,
 				block: 128,
 			}
+		};
+		#[cfg(feature = "tuning")]
+		{
+			let cfg = colmat_primitives::tuning::current();
+			Self {
+				leaf: cfg
+					.llt_leaf
+					.map_or(default.leaf, core::num::NonZeroUsize::get),
+				block: cfg
+					.llt_block
+					.map_or(default.block, core::num::NonZeroUsize::get),
+			}
 		}
+		#[cfg(not(feature = "tuning"))]
+		default
 	}
 }
 
@@ -341,6 +358,11 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 	let req = plan.scratch;
 	let width = par.degree().max(1);
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
+	#[cfg(feature = "trace-plans")]
+	colmat_primitives::trace::note(
+		colmat_primitives::trace::Primitive::Llt,
+		&plan,
+	);
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);
 	node(
