@@ -46,6 +46,9 @@ threadteam = [
 # A thread-local trace of the plans the primitives ran (`colmat_core::trace`, #59). Off by
 # default; without it nothing is recorded and nothing is compiled.
 trace-plans = ["std", "colmat-primitives/trace-plans", "colmat-kernels/trace-plans"]
+# Run-time overrides for kernel selection (`COLMAT_FORCE_KERNEL`) and driver constants
+# (`colmat_core::tuning`, #101). Off by default; without it nothing is parsed or compiled.
+tuning = ["std", "colmat-primitives/tuning", "colmat-kernels/tuning"]
 
 [lints]
 workspace = true

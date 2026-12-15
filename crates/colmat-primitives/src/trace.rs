@@ -52,6 +52,10 @@ pub enum Primitive {
 	SwapRows,
 	/// The leaf of the LU factorization ([`Backend::lu_leaf_run`](crate::Backend::lu_leaf_run)).
 	LuLeaf,
+	/// The Cholesky factorization driver (`colmat_lapack::cholesky::llt_in_place`).
+	Llt,
+	/// The LU factorization driver (`colmat_lapack::lu::lu_in_place`).
+	Lu,
 }
 
 /// A plan a backend can record: any `Debug` value with no borrows.

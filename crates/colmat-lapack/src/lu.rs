@@ -138,12 +138,51 @@ pub struct LuInfo {
 /// The widest node the backend's leaf factors: 8 when the real type is 8 bytes (`f64`, `c64`;
 /// colmat-rs's `F64_RECURSION_THRESHOLD` and `C64_RECURSION_THRESHOLD`, with their
 /// measurements in `factor.rs`), 16 otherwise.
+///
+/// With the `tuning` feature (#101), `COLMAT_LU_LEAF` overrides this width; when unset, the
+/// default above applies unchanged.
 pub fn leaf_width<T: ComplexField>() -> usize {
-	if core::mem::size_of::<T::Real>() == 8 {
+	let default = if core::mem::size_of::<T::Real>() == 8 {
 		8
 	} else {
 		16
+	};
+	#[cfg(feature = "tuning")]
+	{
+		colmat_primitives::tuning::current()
+			.lu_leaf_width
+			.map_or(default, NonZeroUsize::get)
 	}
+	#[cfg(not(feature = "tuning"))]
+	default
+}
+
+/// Effective widest look-ahead panel (`LOOKAHEAD_PANEL`, or `COLMAT_LU_LOOKAHEAD_PANEL` under
+/// `tuning`; `0` disables look-ahead).
+#[inline]
+fn lookahead_panel_limit() -> usize {
+	#[cfg(feature = "tuning")]
+	{
+		colmat_primitives::tuning::current()
+			.lu_lookahead_panel
+			.unwrap_or(LOOKAHEAD_PANEL)
+	}
+	#[cfg(not(feature = "tuning"))]
+	LOOKAHEAD_PANEL
+}
+
+/// Effective minimum team width for look-ahead (`LOOKAHEAD_MIN_WIDTH`, or
+/// `COLMAT_LU_LOOKAHEAD_MIN_WIDTH` under `tuning`).
+#[inline]
+fn lookahead_min_width() -> usize {
+	#[cfg(feature = "tuning")]
+	{
+		colmat_primitives::tuning::current()
+			.lu_lookahead_min_width
+			.map_or(LOOKAHEAD_MIN_WIDTH, NonZeroUsize::get)
+	}
+	#[cfg(not(feature = "tuning"))]
+	LOOKAHEAD_MIN_WIDTH
 }
 
 /// Sections of the trailing update of one level: the swaps with the solve, then the product.
@@ -258,14 +297,14 @@ fn lookahead_pays(
 }
 
 /// The first panel of a right child of `right` columns: the first node of its leftmost chain
-/// that is at most [`LOOKAHEAD_PANEL`] columns or a leaf; 0 when there is none short of the
+/// that is at most `max_panel` columns or a leaf; 0 when there is none short of the
 /// whole child (colmat-rs `lookahead_panel`).
-fn lookahead_panel(right: usize, leaf: usize) -> usize {
-	if right <= LOOKAHEAD_PANEL || right <= leaf {
+fn lookahead_panel(right: usize, leaf: usize, max_panel: usize) -> usize {
+	if max_panel == 0 || right <= max_panel || right <= leaf {
 		return 0;
 	}
 	let mut w = right;
-	while w > LOOKAHEAD_PANEL && w > leaf {
+	while w > max_panel && w > leaf {
 		let b = left_width(w);
 		if b == 0 || b >= w {
 			return 0;
@@ -276,19 +315,22 @@ fn lookahead_panel(right: usize, leaf: usize) -> usize {
 }
 
 /// The panel a level looks ahead to on a region of shape `here`, or 0 when it does not.
+#[allow(clippy::too_many_arguments)]
 fn lookahead(
 	here: ParShape,
 	rows: usize,
 	cols: usize,
 	b: usize,
 	leaf: usize,
+	max_panel: usize,
+	min_width: usize,
 	params: &LuParams,
 ) -> usize {
-	let panel = lookahead_panel(cols, leaf);
+	let panel = lookahead_panel(cols, leaf, max_panel);
 	let p = here.degree();
 	if panel == 0
 		|| params.lookahead_off
-		|| p < LOOKAHEAD_MIN_WIDTH
+		|| p < min_width
 		|| !lookahead_pays(rows, panel, cols - panel, b, p)
 	{
 		0
@@ -301,23 +343,31 @@ fn lookahead(
 struct Lu<'a, B> {
 	backend: &'a B,
 	leaf: usize,
+	lookahead_panel: usize,
+	lookahead_min_width: usize,
 	params: LuParams,
 }
 
 // ---------------------------------------------------------------------------------------------
 // The scratch
 
-/// The plan of [`lu_in_place`]: the shape and column stride of `a`, the parallelism, and the
-/// scratch the factorization takes. `Copy`, and cheap to make: the scratch is a bound computed
-/// from a few plans at the largest shapes the recursion runs, not a walk of the recursion (#83).
+/// The plan of [`lu_in_place`]: the shape and column stride of `a`, the parallelism, the
+/// driver constants (`leaf`, look-ahead limits), and the scratch the factorization takes.
+/// `Copy`, and cheap to make: the scratch is a bound computed from a few plans at the largest
+/// shapes the recursion runs, not a walk of the recursion (#83).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LuPlan {
 	nrows: usize,
 	ncols: usize,
 	col_stride: isize,
 	par: ParShape,
+	leaf: usize,
+	lookahead_panel: usize,
+	lookahead_min_width: usize,
 	/// Whether the recursion may look ahead: off only for the test switch of [`LuParams`].
 	lookahead: bool,
+	#[cfg(feature = "tuning")]
+	tuning: colmat_primitives::tuning::TuningConfig,
 	scratch: ScratchReq,
 }
 
@@ -352,6 +402,9 @@ impl LuPlan {
 		params: &LuParams,
 	) -> Self {
 		let size = Ord::min(nrows, ncols);
+		let leaf = leaf_width::<T>();
+		let lookahead_panel = lookahead_panel_limit();
+		let lookahead_min_width = lookahead_min_width();
 		let scratch = ScratchReq::shared(StackReq::new::<usize>(size)).and(
 			recursion_bound::<T, B>(
 				backend,
@@ -360,6 +413,9 @@ impl LuPlan {
 				col_stride,
 				par,
 				!params.lookahead_off,
+				leaf,
+				lookahead_panel,
+				lookahead_min_width,
 			),
 		);
 		Self {
@@ -367,7 +423,12 @@ impl LuPlan {
 			ncols,
 			col_stride,
 			par,
+			leaf,
+			lookahead_panel,
+			lookahead_min_width,
 			lookahead: !params.lookahead_off,
+			#[cfg(feature = "tuning")]
+			tuning: colmat_primitives::tuning::current(),
 			scratch,
 		}
 	}
@@ -402,6 +463,24 @@ impl LuPlan {
 	pub fn par(&self) -> ParShape {
 		self.par
 	}
+
+	/// The leaf width of the recursion.
+	#[inline]
+	pub fn leaf_width(&self) -> usize {
+		self.leaf
+	}
+
+	/// The maximum look-ahead panel width (`0` when look-ahead is disabled).
+	#[inline]
+	pub fn lookahead_panel(&self) -> usize {
+		self.lookahead_panel
+	}
+
+	/// The minimum team width at which look-ahead may run.
+	#[inline]
+	pub fn lookahead_min_width(&self) -> usize {
+		self.lookahead_min_width
+	}
 }
 
 /// A bound on the scratch of the recursion of an `m x ncols` factorization on `par`, and of the
@@ -418,6 +497,7 @@ impl LuPlan {
 ///   (at most `min(degree, ncols / MIN_CHUNK_COLS)` of them);
 /// - on a team of at least `LOOKAHEAD_MIN_WIDTH` with look-ahead on, the look-ahead panel's own
 ///   factorization (at most `LOOKAHEAD_PANEL` columns, on one thread) in front of a product.
+#[allow(clippy::too_many_arguments)]
 fn recursion_bound<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	m: usize,
@@ -425,12 +505,14 @@ fn recursion_bound<T: ComplexField, B: Backend<T>>(
 	cs: isize,
 	par: ParShape,
 	lookahead: bool,
+	leaf: usize,
+	lookahead_panel: usize,
+	lookahead_min_width: usize,
 ) -> ScratchReq {
 	let size = Ord::min(m, ncols);
 	if size == 0 {
 		return ScratchReq::EMPTY;
 	}
-	let leaf = leaf_width::<T>();
 	let w = Ord::min(size, leaf);
 	let mut req = backend.lu_leaf_scratch(
 		&backend
@@ -461,14 +543,18 @@ fn recursion_bound<T: ComplexField, B: Backend<T>>(
 			chunk.saturating_mul(parts),
 		)));
 	}
-	if lookahead && degree >= LOOKAHEAD_MIN_WIDTH {
+	if lookahead && lookahead_panel > 0 && degree >= lookahead_min_width {
+		let max_panel = Ord::max(lookahead_panel, leaf);
 		let panel = recursion_bound::<T, B>(
 			backend,
 			m,
-			Ord::min(ncols, LOOKAHEAD_PANEL),
+			Ord::min(ncols, max_panel),
 			cs,
 			ParShape::Seq,
 			false,
+			leaf,
+			lookahead_panel,
+			lookahead_min_width,
 		)
 		.caller_backed_bytes(1);
 		req =
@@ -521,6 +607,8 @@ pub fn lu_in_place_scratch_walk<T: ComplexField, B: Backend<T>>(
 	let lu = Lu {
 		backend,
 		leaf: leaf_width::<T>(),
+		lookahead_panel: lookahead_panel_limit(),
+		lookahead_min_width: lookahead_min_width(),
 		params: *params,
 	};
 	let recursion =
@@ -567,7 +655,16 @@ fn node_scratch<T: ComplexField, B: Backend<T>>(
 	let (rows1, cols1) = (m - bs, n - bs);
 	let mut req = node_scratch::<T, B>(lu, m, bs, 0, bs, cs, par, done);
 	let here = par.narrowed(trailing_update_width::<T>(par, rows1, cols1, bs));
-	let panel = lookahead(here, rows1, cols1, bs, lu.leaf, &lu.params);
+	let panel = lookahead(
+		here,
+		rows1,
+		cols1,
+		bs,
+		lu.leaf,
+		lu.lookahead_panel,
+		lu.lookahead_min_width,
+		&lu.params,
+	);
 	req = req.or(trailing_scratch::<T, B>(
 		lu, m, rows1, cols1, bs, cs, here, panel,
 	));
@@ -750,8 +847,9 @@ pub fn lu_in_place_with<'out, I: Index, T: ComplexField, B: Backend<T>>(
 /// # Panics
 ///
 /// When `a` is not of the plan's shape and column stride, its row stride is not 1, `par` is not
-/// of the plan's shape, `perm` or `perm_inv` does not hold `m` entries, `m` does not fit `I`, or
-/// `stack` cannot hold the scratch; before `a` is written.
+/// of the plan's shape, `perm` or `perm_inv` does not hold `m` entries, `m` does not fit `I`,
+/// `stack` cannot hold the scratch, or (with `tuning`) the active tuning configuration differs
+/// from the one the plan was built with; before `a` is written.
 pub fn lu_in_place_with_plan<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &LuPlan,
@@ -792,6 +890,11 @@ fn run<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	stack: &mut MemStack,
 	params: &LuParams,
 ) -> (LuInfo, PermRef<'out, I>) {
+	#[cfg(feature = "tuning")]
+	assert!(
+		colmat_primitives::tuning::current() == plan.tuning,
+		"the active tuning configuration differs from the one the LU plan was built with"
+	);
 	debug_assert!(plan.lookahead != params.lookahead_off);
 	let (m, n) = (a.nrows(), a.ncols());
 	let req = plan.scratch();
@@ -806,6 +909,11 @@ fn run<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	)));
 	let width = par.degree().max(1);
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
+	#[cfg(feature = "trace-plans")]
+	colmat_primitives::trace::note(
+		colmat_primitives::trace::Primitive::Lu,
+		plan,
+	);
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);
 	let size = Ord::min(m, n);
@@ -829,7 +937,9 @@ fn run<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	let trans: &mut [usize] = &mut trans;
 	let lu = Lu {
 		backend,
-		leaf: leaf_width::<T>(),
+		leaf: plan.leaf,
+		lookahead_panel: plan.lookahead_panel,
+		lookahead_min_width: plan.lookahead_min_width,
 		params: *params,
 	};
 	let mut a = a;
@@ -1058,7 +1168,16 @@ fn trailing_update<T: ComplexField, B: Backend<T>>(
 	let (a01, a11) = a_r.split_at_row_mut(b);
 	let a01 = a01.rb();
 	let mut a11 = a11;
-	let panel = lookahead(here.shape(), rows1, cols1, b, lu.leaf, &lu.params);
+	let panel = lookahead(
+		here.shape(),
+		rows1,
+		cols1,
+		b,
+		lu.leaf,
+		lu.lookahead_panel,
+		lu.lookahead_min_width,
+		&lu.params,
+	);
 	if panel == 0 {
 		matmul_prechecked(
 			backend,

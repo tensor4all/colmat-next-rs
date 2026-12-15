@@ -137,8 +137,11 @@ impl LltBlocking {
 	/// colmat-rs's blocking for `T`: leaves of 32 and blocks of 64 when the real type is 8 bytes
 	/// (`f64`, `c64`; colmat-rs#192), leaves of 64 and blocks of 128 otherwise (colmat-rs's LDLT
 	/// defaults, which its LLT keeps for the other scalars).
+	///
+	/// With the `tuning` feature (#101), `COLMAT_LLT_LEAF` and `COLMAT_LLT_BLOCK` override
+	/// `leaf` and `block` respectively; when unset, the defaults above apply unchanged.
 	pub fn of<T: ComplexField>() -> Self {
-		if core::mem::size_of::<T::Real>() == 8 {
+		let default = if core::mem::size_of::<T::Real>() == 8 {
 			Self {
 				leaf: 32,
 				block: 64,
@@ -148,7 +151,21 @@ impl LltBlocking {
 				leaf: 64,
 				block: 128,
 			}
+		};
+		#[cfg(feature = "tuning")]
+		{
+			let cfg = colmat_primitives::tuning::current();
+			Self {
+				leaf: cfg
+					.llt_leaf
+					.map_or(default.leaf, core::num::NonZeroUsize::get),
+				block: cfg
+					.llt_block
+					.map_or(default.block, core::num::NonZeroUsize::get),
+			}
 		}
+		#[cfg(not(feature = "tuning"))]
+		default
 	}
 }
 
@@ -169,6 +186,8 @@ pub struct LltPlan {
 	col_stride: isize,
 	par: ParShape,
 	blocking: LltBlocking,
+	#[cfg(feature = "tuning")]
+	tuning: colmat_primitives::tuning::TuningConfig,
 	scratch: ScratchReq,
 }
 
@@ -213,6 +232,8 @@ impl LltPlan {
 			col_stride,
 			par,
 			blocking,
+			#[cfg(feature = "tuning")]
+			tuning: colmat_primitives::tuning::current(),
 			scratch,
 		}
 	}
@@ -353,8 +374,9 @@ pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 /// # Panics
 ///
 /// When `a` is not `n x n` for the plan's `n`, its row stride is not 1, its column stride is not
-/// the plan's, `par` is not of the plan's shape, or `stack` cannot hold the scratch; before `a`
-/// is written.
+/// the plan's, `par` is not of the plan's shape, `stack` cannot hold the scratch, or (with
+/// `tuning`) the active tuning configuration differs from the one the plan was built with; before
+/// `a` is written.
 pub fn llt_in_place_with_plan<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	plan: &LltPlan,
@@ -383,10 +405,20 @@ fn run<T: ComplexField, B: Backend<T>>(
 	par: Par<'_>,
 	stack: &mut MemStack,
 ) -> Result<LltInfo, LltError> {
+	#[cfg(feature = "tuning")]
+	assert!(
+		colmat_primitives::tuning::current() == plan.tuning,
+		"the active tuning configuration differs from the one the LLT plan was built with"
+	);
 	let blocking = plan.blocking;
 	let req = plan.scratch;
 	let width = par.degree().max(1);
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
+	#[cfg(feature = "trace-plans")]
+	colmat_primitives::trace::note(
+		colmat_primitives::trace::Primitive::Llt,
+		plan,
+	);
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);
 	node(
