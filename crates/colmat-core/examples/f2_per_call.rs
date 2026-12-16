@@ -48,7 +48,7 @@ use colmat_primitives::swap::swap_rows;
 use colmat_primitives::trsm::{Triangular, trsm_with_scratch};
 use colmat_traits::ComplexField;
 use core::hint::black_box;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use dyn_stack::{MemBuffer, MemStack};
 use std::time::{Duration, Instant};
 
 /// The orders.
@@ -243,11 +243,6 @@ fn counts(f: impl FnOnce()) -> Option<String> {
 	None
 }
 
-/// A stack larger than any call here takes.
-fn buffer() -> MemBuffer {
-	MemBuffer::new(StackReq::new_aligned::<u8>(4 << 20, 128))
-}
-
 fn identity<T: ComplexField>(s: usize) -> Mat<T> {
 	Mat::from_fn(s, s, |i, j| {
 		if i == j {
@@ -271,10 +266,10 @@ where
 	let b = NativeBackend;
 	let a = identity::<T>(s);
 	let mut c = identity::<T>(s);
-	let mut mem = buffer();
 	let call = GemmCall::new(s, s, s);
 	let p = b.gemm_plan(black_box(call), ParShape::Seq);
 	let req = b.gemm_scratch(&p, 1);
+	let mut mem = MemBuffer::new(req.caller_backed(1));
 	let plan = time(|| {
 		black_box(b.gemm_plan(black_box(call), ParShape::Seq));
 	});
@@ -340,10 +335,10 @@ where
 	let b = NativeBackend;
 	let a = identity::<T>(s);
 	let mut c = identity::<T>(s);
-	let mut mem = buffer();
 	let call = GemmtCall::new(s, s, false);
 	let p = b.gemmt_plan(black_box(call), ParShape::Seq);
 	let req = b.gemmt_scratch(&p);
+	let mut mem = MemBuffer::new(req.caller_backed(1));
 	let plan = time(|| {
 		black_box(b.gemmt_plan(black_box(call), ParShape::Seq));
 	});
@@ -410,10 +405,10 @@ where
 	let b = NativeBackend;
 	let l = identity::<T>(s);
 	let mut x = identity::<T>(s);
-	let mut mem = buffer();
 	let call = TrsmCall::new(s, s, false, 1, x.col_stride());
 	let p = b.trsm_plan(black_box(call), ParShape::Seq);
 	let req = b.trsm_scratch(&p);
+	let mut mem = MemBuffer::new(req.caller_backed(1));
 	let plan = time(|| {
 		black_box(b.trsm_plan(black_box(call), ParShape::Seq));
 	});
@@ -472,10 +467,10 @@ where
 	let mut a = identity::<T>(s);
 	// row `j` with row `j + 1`, the last with itself: `probes/f2/colmat-rs` makes the same swaps
 	let trans: Vec<usize> = (0..s).map(|j| usize::from(j + 1 < s)).collect();
-	let mut mem = buffer();
 	let call = SwapRowsCall::new(s, s, s, 1, a.col_stride());
 	let p = b.swap_rows_plan(black_box(call), ParShape::Seq);
 	let req = b.swap_rows_scratch(&p);
+	let mut mem = MemBuffer::new(req.caller_backed(1));
 	let plan = time(|| {
 		black_box(b.swap_rows_plan(black_box(call), ParShape::Seq));
 	});
@@ -518,10 +513,10 @@ where
 	// the identity is its own LU factorization, with no transposition
 	let mut a = identity::<T>(s);
 	let mut trans = vec![0usize; s];
-	let mut mem = buffer();
 	let call = LuLeafCall::new(s, s, 0, s, 1, a.col_stride());
 	let p = b.lu_leaf_plan(black_box(call), ParShape::Seq);
 	let req = b.lu_leaf_scratch(&p);
+	let mut mem = MemBuffer::new(req.caller_backed(1));
 	let plan = time(|| {
 		black_box(b.lu_leaf_plan(black_box(call), ParShape::Seq));
 	});
@@ -577,10 +572,10 @@ where
 	let b = NativeBackend;
 	// the identity is its own Cholesky factor
 	let mut a = identity::<T>(s);
-	let mut mem = buffer();
 	let call = PotrfLeafCall::new(s, 1, a.col_stride());
 	let p = b.potrf_leaf_plan(call, ParShape::Seq);
 	let req = b.potrf_leaf_scratch(&p);
+	let mut mem = MemBuffer::new(req.caller_backed(1));
 	let plan = time(|| {
 		black_box(b.potrf_leaf_plan(black_box(call), ParShape::Seq));
 	});
@@ -636,7 +631,13 @@ where
 	NativeBackend: Backend<T>,
 {
 	let mut a = identity::<T>(s);
-	let mut mem = buffer();
+	let req = colmat_lapack::cholesky::llt_in_place_scratch::<T, NativeBackend>(
+		&NativeBackend,
+		s,
+		a.col_stride(),
+		ParShape::Seq,
+	);
+	let mut mem = MemBuffer::new(req.caller_backed(1));
 	let mut llt_once = || {
 		black_box(colmat_lapack::cholesky::llt_in_place(
 			&NativeBackend,
@@ -670,6 +671,14 @@ where
 		);
 	}
 	let mut a = identity::<T>(s);
+	let req = colmat_lapack::lu::lu_in_place_scratch::<T, NativeBackend>(
+		&NativeBackend,
+		s,
+		s,
+		a.col_stride(),
+		ParShape::Seq,
+	);
+	let mut mem = MemBuffer::new(req.caller_backed(1));
 	let mut perm = vec![0usize; s];
 	let mut perm_inv = vec![0usize; s];
 	let mut lu_once = || {
