@@ -147,6 +147,8 @@ pub struct LeafPlan {
 	/// serial nanoseconds per multiply-add, as bits (the plan stays `Eq`): the serial time is
 	/// computed when asked for (#83)
 	ns_per_mac: u64,
+	#[cfg(feature = "tuning")]
+	kernel: crate::tuning::PotrfLeafKernel,
 }
 
 impl LeafPlan {
@@ -159,14 +161,56 @@ impl LeafPlan {
 		stage: bool,
 	) -> Self {
 		let n = call.n;
+		let stage =
+			stage && call.row_stride != 1 && (1..=MAX_STAGED).contains(&n);
 		Self {
 			call,
 			par,
-			stage: stage
-				&& call.row_stride != 1
-				&& (1..=MAX_STAGED).contains(&n),
+			stage,
 			ns_per_mac: ns_per_mac.to_bits(),
+			#[cfg(feature = "tuning")]
+			kernel: if call.row_stride == 1 || stage {
+				crate::tuning::PotrfLeafKernel::Simd
+			} else {
+				crate::tuning::PotrfLeafKernel::Scalar
+			},
 		}
+	}
+
+	/// [`LeafPlan::new`] with an optional forced kernel override (`tuning` feature, #101).
+	///
+	/// Forcing [`PotrfLeafKernel::Scalar`](crate::tuning::PotrfLeafKernel::Scalar) disables
+	/// staging and runs the scalar leaf; forcing `Simd` uses the SIMD leaf (staging if
+	/// non-column-major and `n <= MAX_STAGED`, falling back to scalar if `n > MAX_STAGED`).
+	#[cfg(feature = "tuning")]
+	pub fn with_forced_kernel(
+		call: PotrfLeafCall,
+		par: ParShape,
+		ns_per_mac: f64,
+		stage: bool,
+		forced: Option<crate::tuning::PotrfLeafKernel>,
+	) -> Self {
+		use crate::tuning::PotrfLeafKernel;
+		match forced {
+			None => Self::new(call, par, ns_per_mac, stage),
+			Some(PotrfLeafKernel::Scalar) => Self {
+				call,
+				par,
+				stage: false,
+				ns_per_mac: ns_per_mac.to_bits(),
+				kernel: PotrfLeafKernel::Scalar,
+			},
+			Some(PotrfLeafKernel::Simd) => {
+				Self::new(call, par, ns_per_mac, true)
+			},
+		}
+	}
+
+	/// The leaf kernel this plan runs (`tuning` feature, #101).
+	#[cfg(feature = "tuning")]
+	#[inline]
+	pub fn kernel(&self) -> crate::tuning::PotrfLeafKernel {
+		self.kernel
 	}
 
 	/// The call the plan was made for.
@@ -275,6 +319,12 @@ pub fn run_leaf<T: ComplexField>(
 	let (roots, stack) = stack.make_uninit::<T::Real>(n);
 	let mut roots = Roots::new(roots);
 	let mut a = a;
+	#[cfg(feature = "tuning")]
+	if plan.kernel == crate::tuning::PotrfLeafKernel::Scalar {
+		return scalar_leaf(a, &reg)
+			.map(|regularized| LeafInfo { regularized })
+			.map_err(|index| NonPositivePivot { index });
+	}
 	let result = if let Some(a) = a.rb_mut().try_as_col_major_mut() {
 		simd_leaf(a, &mut roots, &reg)
 	} else if plan.stage {

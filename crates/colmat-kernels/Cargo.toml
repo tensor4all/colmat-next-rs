@@ -50,6 +50,8 @@ apple-sme = [
 threadteam = ["std", "colmat-base/threadteam", "colmat-primitives/threadteam"]
 # Records the plans this backend runs (`colmat_primitives::trace`, #59).
 trace-plans = ["std", "colmat-primitives/trace-plans"]
+# Run-time overrides for kernel selection (`COLMAT_FORCE_KERNEL`, #101). Off by default.
+tuning = ["std", "colmat-primitives/tuning"]
 
 # Counts calls (`colmat_primitives::probe`, #100).
 probe-counters = ["std", "colmat-primitives/probe-counters"]

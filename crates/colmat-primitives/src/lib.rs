@@ -25,6 +25,7 @@
 //! - [`trsm`]: the triangular solve: its driver, and the recursion over any backend's product;
 //! - `trace` (feature `trace-plans`): the plans that ran;
 //! - `probe` (feature `probe-counters`): the call counters of the per-call fixed cost;
+//! - `tuning` (feature `tuning`): run-time overrides for kernel selection and driver constants (#101);
 //! - `conformance` (feature `conformance`): the conformance suite a backend runs in its tests.
 //!
 //! # Provenance
@@ -64,6 +65,8 @@ pub mod swap;
 #[cfg(feature = "trace-plans")]
 pub mod trace;
 pub mod trsm;
+#[cfg(feature = "tuning")]
+pub mod tuning;
 
 pub use backend::{
 	Backend, Estimate, GemmCall, GemmtCall, LuLeafCall, PotrfLeafCall,

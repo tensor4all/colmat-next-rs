@@ -102,6 +102,8 @@ pub struct LuLeafPlan {
 	/// serial nanoseconds per multiply-add, as bits (the plan stays `Eq`): the serial time is
 	/// computed when asked for (#83)
 	ns_per_mac: u64,
+	#[cfg(feature = "tuning")]
+	kernel: crate::tuning::LuLeafKernel,
 }
 
 impl LuLeafPlan {
@@ -129,7 +131,70 @@ impl LuLeafPlan {
 				&& w > 0 && m > 0
 				&& is_row_major(row_stride, col_stride),
 			ns_per_mac: ns_per_mac.to_bits(),
+			#[cfg(feature = "tuning")]
+			kernel: crate::tuning::LuLeafKernel::Scalar,
 		}
+	}
+
+	/// [`LuLeafPlan::new`] with backend SIMD availability and an optional forced kernel
+	/// override (`tuning` feature, #101).
+	///
+	/// Forcing [`LuLeafKernel::Scalar`](crate::tuning::LuLeafKernel::Scalar) disables staging
+	/// and records `Scalar`. Otherwise, when `has_simd` is true and the panel is column-major
+	/// or staged, the plan records `Simd`.
+	#[cfg(feature = "tuning")]
+	pub fn with_kernel(
+		call: LuLeafCall,
+		par: ParShape,
+		ns_per_mac: f64,
+		stage: bool,
+		has_simd: bool,
+		forced: Option<crate::tuning::LuLeafKernel>,
+	) -> Self {
+		use crate::tuning::LuLeafKernel;
+		let LuLeafCall {
+			m,
+			start,
+			end,
+			row_stride,
+			col_stride,
+			..
+		} = call;
+		let w = end.saturating_sub(start);
+		match forced {
+			Some(LuLeafKernel::Scalar) => Self {
+				call,
+				par,
+				stage: false,
+				ns_per_mac: ns_per_mac.to_bits(),
+				kernel: LuLeafKernel::Scalar,
+			},
+			None | Some(LuLeafKernel::Simd) => {
+				let allow_stage = stage || forced == Some(LuLeafKernel::Simd);
+				let staged = allow_stage
+					&& w > 0 && m > 0
+					&& is_row_major(row_stride, col_stride);
+				let kernel = if has_simd && (row_stride == 1 || staged) {
+					LuLeafKernel::Simd
+				} else {
+					LuLeafKernel::Scalar
+				};
+				Self {
+					call,
+					par,
+					stage: staged,
+					ns_per_mac: ns_per_mac.to_bits(),
+					kernel,
+				}
+			},
+		}
+	}
+
+	/// The leaf kernel this plan runs (`tuning` feature, #101).
+	#[cfg(feature = "tuning")]
+	#[inline]
+	pub fn kernel(&self) -> crate::tuning::LuLeafKernel {
+		self.kernel
 	}
 
 	/// The call the plan was made for.

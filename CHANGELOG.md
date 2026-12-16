@@ -25,6 +25,31 @@ All notable changes are recorded here. The format follows
   time of one call of each primitive at orders 1 to 32, split into plan, scratch query, stack
   check, run and glue, next to colmat-rs's matching entries, and the drivers' fixed cost
   predicted as `Σ calls × per-call cost`.
+- `colmat-primitives`, `colmat-kernels`, `colmat-lapack`, `colmat-core` (#101; probes S2 and D,
+  `kernel-selection.md` §5.6 and §11.11, proposed in this trial): the opt-in `tuning` feature
+  (off by default; zero cost and no behaviour change when off). All tuning environment variables
+  are parsed once through a single entry point (`colmat_primitives::tuning::TuningConfig::from_env`,
+  cached in a process-wide `OnceLock` on first use; `with_config` provides a thread-local scoped
+  override for single-binary sweeps and tests). Honours `COLMAT_FORCE_KERNEL=<primitive>:<kernel>[,...]`
+  (`gemm`: `generic`, `nano_gemm`, `t4a_gemm`, `x86_avx2`, `x86_avx512`; `gemmt`: `recursive`,
+  `x86_avx2`, `x86_avx512`; `trsm`: `staged`, `in_place`; `potrf_leaf`: `simd`, `scalar`;
+  `swap_rows`: `default`; `lu_leaf`: `simd`, `scalar`) and the driver constants
+  `COLMAT_LLT_LEAF`, `COLMAT_LLT_BLOCK`, `COLMAT_LU_LEAF`, `COLMAT_LU_LOOKAHEAD_PANEL` and
+  `COLMAT_LU_LOOKAHEAD_MIN_WIDTH`. Invalid syntax, unknown names, duplicates, out-of-range
+  integers and kernels unsupported on the running host are reported as `TuningError` (and panic on
+  automatic initialization), never silently ignored. `colmat-lapack` gains `trace-plans`
+  (`Primitive::Llt` recording `LltPlan`, `Primitive::Lu` recording `LuPlan` with `leaf_width`,
+  `lookahead_panel` and `lookahead_min_width`), and `LeafPlan`/`LuLeafPlan` record their active
+  kernel under `tuning` so every overridden value that ran is visible in `trace-plans`.
+- `colmat-lapack` (#83, step 3 (c), proposed in this trial): `llt_in_place_with_plan` and
+  `lu_in_place_with_plan` factor on an `LltPlan` / `LuPlan` the caller built once, for many
+  matrices of one shape, column stride and parallelism; the plan and its scratch bound are not
+  rebuilt at every call. They panic before `a` is written when `a`, its column stride or `par`
+  is not the plan's, and give the bits of `llt_in_place` / `lu_in_place`, which now build their
+  plan and run the same code. `LuPlan` records whether the recursion may look ahead. Measured on
+  an Apple M1 Pro on `Par::Seq`, the plan built outside the timed region: 5–8 % less time for LU
+  `f64` at orders 16 and 32, 1–2 % at 64, 2 % for LLT `f64` at 64, nothing measurable from 128
+  up. This is not enough to reach #83's ±5 % against colmat-rs at those orders.
 - `colmat-lapack` (#88; #54 stage 3): the LU factorization with partial pivoting
   (`lu::lu_in_place`, `lu_in_place_scratch`) and its solve (`lu_solve_in_place`,
   `lu_solve_in_place_scratch`), ported from colmat-rs's recursion (`45a5be2`,

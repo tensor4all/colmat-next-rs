@@ -29,6 +29,9 @@ trace-plans = ["std"]
 # Call counters for the per-call fixed cost (`colmat_primitives::probe`, #100). Off by default;
 # without it nothing is counted and the hooks compile to nothing.
 probe-counters = ["std", "colmat-base/probe-counters"]
+# Run-time overrides for kernel selection (`COLMAT_FORCE_KERNEL`) and driver constants
+# (`colmat_primitives::tuning`, #101). Off by default; without it nothing is parsed or compiled.
+tuning = ["std"]
 # The conformance suite of `Backend` (`colmat_primitives::conformance`, #60 step 3), for the tests
 # of a backend. Its team checks are compiled with `threadteam` only.
 conformance = ["std", "colmat-base/test-support"]

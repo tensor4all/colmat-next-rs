@@ -98,6 +98,11 @@ jobs:
       - run: >-
           cargo test -p colmat-core --profile ci --features probe-counters --test probe_counts
       - run: cargo test -p colmat-primitives --profile ci --features probe-counters --doc probe
+      # Run-time tuning overrides (`tuning`, #101) are off by default: test them with `trace-plans`.
+      - run: >-
+          cargo test -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core --profile ci
+          --features colmat-primitives/tuning,colmat-primitives/trace-plans,colmat-kernels/tuning,colmat-kernels/trace-plans,colmat-lapack/tuning,colmat-lapack/trace-plans,colmat-core/tuning,colmat-core/trace-plans
+          -- tuning
 
   msrv:
     name: msrv

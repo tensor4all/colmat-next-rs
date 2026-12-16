@@ -5,9 +5,9 @@
 //!
 //! - `colmat-base` (re-exported at the root): the views, the execution layer and the host probe
 //!   (step 1 of #60);
-//! - `colmat-primitives` ([`backend`], [`generic`], [`split`], and `trace` with the feature
-//!   `trace-plans`): the [`Backend`] trait, the generic backend and the driver over any backend
-//!   (step 2 of #60);
+//! - `colmat-primitives` ([`backend`], [`generic`], [`split`], `trace` with the feature
+//!   `trace-plans`, and `tuning` with the feature `tuning`): the [`Backend`] trait, the generic
+//!   backend and the driver over any backend (step 2 of #60);
 //! - `colmat-kernels` ([`NativeBackend`] and its plan): the native backend of `f32`, `f64`, `c32`
 //!   and `c64`.
 //!
@@ -26,6 +26,9 @@ pub use colmat_base::*;
 #[cfg(feature = "trace-plans")]
 #[doc(no_inline)]
 pub use colmat_primitives::trace;
+#[cfg(feature = "tuning")]
+#[doc(no_inline)]
+pub use colmat_primitives::tuning;
 #[doc(no_inline)]
 pub use colmat_primitives::{
 	Backend, Estimate, GemmCall, GemmtCall, GenericBackend, LuLeafCall,
