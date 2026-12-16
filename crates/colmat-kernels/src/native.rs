@@ -395,7 +395,6 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
-
 				probe::note_run(Op::Gemmt);
 				native_gemmt_run(plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, Some(stack), false)
 			}
@@ -475,7 +474,6 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) {
-
 				probe::note_run(Op::Trsm);
 				plan.check(&tri, &rhs, &par);
 				#[cfg(feature = "trace-plans")]
@@ -544,7 +542,6 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) -> Result<LeafInfo, NonPositivePivot> {
-
 				probe::note_run(Op::PotrfLeaf);
 				plan.check(&a, &par);
 				#[cfg(feature = "trace-plans")]
@@ -591,7 +588,6 @@ macro_rules! native {
 				par: Par<'_>,
 				_: &mut MemStack,
 			) {
-
 				probe::note_run(Op::SwapRows);
 				plan.check(&mat, trans, &par);
 				#[cfg(feature = "trace-plans")]
@@ -648,7 +644,6 @@ macro_rules! native {
 				par: Par<'_>,
 				stack: &mut MemStack,
 			) -> usize {
-
 				probe::note_run(Op::LuLeaf);
 				plan.check(&a, start, end, trans, &par);
 				#[cfg(feature = "trace-plans")]

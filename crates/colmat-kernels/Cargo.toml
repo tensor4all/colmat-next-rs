@@ -55,5 +55,6 @@ tuning = ["std", "colmat-primitives/tuning"]
 
 # Counts calls (`colmat_primitives::probe`, #100).
 probe-counters = ["std", "colmat-primitives/probe-counters"]
+
 [lints]
 workspace = true

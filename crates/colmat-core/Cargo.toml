@@ -54,6 +54,7 @@ tuning = ["std", "colmat-primitives/tuning", "colmat-kernels/tuning"]
 probe-counters = ["std", "colmat-primitives/probe-counters", "colmat-kernels/probe-counters",
 	"colmat-lapack/probe-counters",
 ]
+
 [lints]
 workspace = true
 

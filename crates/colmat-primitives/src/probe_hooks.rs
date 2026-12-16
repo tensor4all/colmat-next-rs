@@ -1,4 +1,4 @@
-//! The hooks of [`probe`](crate::probe) (#100): called by the backends of this repository, the
+//! The hooks of `probe` (#100): called by the backends of this repository, the
 //! entries of this crate and the drivers above it. Each compiles to nothing without the feature
 //! `probe-counters`. Not an API.
 
