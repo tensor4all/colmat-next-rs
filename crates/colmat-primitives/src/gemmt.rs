@@ -175,6 +175,7 @@ pub fn check_call<T>(
 	rhs: &MatRef<'_, T, usize, usize>,
 	par: &Par<'_>,
 ) {
+	crate::probe_hooks::note_plan_check();
 	let GemmtCall { n, k, .. } = call;
 	equator::assert!(all(
 		dst.nrows() == n,
@@ -437,6 +438,7 @@ pub fn run_recursive<T: ComplexField, B: Backend<T>>(
 		// before anything is written: the first product of the recursion would find a short
 		// stack only after the blocks before it ran
 		let req = recursive_scratch(backend, plan);
+		crate::probe_hooks::note_stack_check();
 		equator::assert!(stack.can_hold(req.caller_backed(plan.width)));
 		let (region, _) =
 			take_region(stack, req.caller_backed_bytes(plan.width));
@@ -725,6 +727,7 @@ pub fn gemmt_with_scratch<
 	let (n, k) = (dst.nrows().unbound(), lhs.ncols().unbound());
 	let (req, width) =
 		gemmt_needs(backend, n, k, triangle.is_strict(), par.shape());
+	crate::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	gemmt_imp(
 		backend,

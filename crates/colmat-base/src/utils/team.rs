@@ -151,8 +151,12 @@ pub fn run(team: TeamExec<'_>, n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
 		return f(0, 1);
 	}
 	if m == size {
+		#[cfg(feature = "probe-counters")]
+		crate::probe::note_dispatch();
 		team.run(f);
 	} else {
+		#[cfg(feature = "probe-counters")]
+		crate::probe::note_dispatch();
 		let _ = team.split(&[m], |_c, child| {
 			child.run(f);
 		});
@@ -404,6 +408,8 @@ fn deal<P: Producer, F: Sync + for<'c> Fn(P::Item, usize, TeamExec<'c>)>(
 		Piece(UnsafeCell::new(Some(b))),
 	];
 	note_split(2);
+	#[cfg(feature = "probe-counters")]
+	crate::probe::note_dispatch();
 	team.split(&[left_size, size - left_size], |c, child| {
 		// SAFETY: the split runs its callback once per child index `c < 2`, so each half is
 		// taken once, by one thread

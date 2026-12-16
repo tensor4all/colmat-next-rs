@@ -144,6 +144,7 @@ impl TilePlan {
 		rhs: &MatRef<'_, T, usize, usize>,
 		par: &Par<'_>,
 	) {
+		crate::probe_hooks::note_plan_check();
 		let GemmCall { m, n, k } = self.call;
 		equator::assert!(all(
 			dst.nrows() == m,

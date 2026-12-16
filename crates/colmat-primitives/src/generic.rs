@@ -34,6 +34,7 @@ use crate::potrf::{
 	LeafInfo, LeafPlan, NonPositivePivot, Regularization, leaf_scratch,
 	run_leaf,
 };
+use crate::probe_hooks::{self as probe, Op};
 use crate::row::RowRef;
 use crate::split::{TilePlan, split_product};
 use crate::swap::{SwapPlan, run_swap};
@@ -730,6 +731,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 
 	#[inline]
 	fn gemm_plan(&self, call: GemmCall, par: ParShape) -> TilePlan {
+		probe::note_plan(Op::Gemm);
 		#[cfg(feature = "tuning")]
 		{
 			use crate::tuning::{GemmKernel, current};
@@ -745,6 +747,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 
 	#[inline]
 	fn gemm_scratch(&self, _: &TilePlan, _: usize) -> ScratchReq {
+		probe::note_scratch(Op::Gemm);
 		ScratchReq::EMPTY
 	}
 
@@ -766,6 +769,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		par: Par<'_>,
 		_: &mut MemStack,
 	) {
+		probe::note_run(Op::Gemm);
 		plan.check(&dst, &lhs, &rhs, &par);
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::Gemm, plan);
@@ -777,6 +781,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// The recursion of [`crate::gemmt`] over this backend's product.
 	#[inline]
 	fn gemmt_plan(&self, call: GemmtCall, par: ParShape) -> RecursivePlan {
+		probe::note_plan(Op::Gemmt);
 		#[cfg(feature = "tuning")]
 		{
 			use crate::tuning::{GemmtKernel, current};
@@ -794,6 +799,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// order 16 are on the call stack), apart from the depth split of a matrix-vector product,
 	/// which a triangle never runs (its blocks have at least 8 rows and columns).
 	fn gemmt_scratch(&self, plan: &RecursivePlan) -> ScratchReq {
+		probe::note_scratch(Op::Gemmt);
 		recursive_scratch::<T, _>(self, plan)
 	}
 
@@ -815,6 +821,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		par: Par<'_>,
 		stack: &mut MemStack,
 	) {
+		probe::note_run(Op::Gemmt);
 		plan.check(&dst, &lhs, &rhs, &par);
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::Gemmt, plan);
@@ -839,6 +846,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// generic backend is the reference, and stays on the right-hand side it is given.
 	#[inline]
 	fn trsm_plan(&self, call: TrsmCall, par: ParShape) -> SolvePlan {
+		probe::note_plan(Op::Trsm);
 		#[cfg(feature = "tuning")]
 		let stage = crate::tuning::current().trsm
 			== Some(crate::tuning::TrsmKernel::Staged);
@@ -850,6 +858,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// Empty apart from the depth split of a matrix-vector product of one right-hand side: the
 	/// generic product takes no scratch otherwise, and the plan does not stage.
 	fn trsm_scratch(&self, plan: &SolvePlan) -> ScratchReq {
+		probe::note_scratch(Op::Trsm);
 		solve_scratch::<T, _>(self, plan)
 	}
 
@@ -867,6 +876,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		par: Par<'_>,
 		stack: &mut MemStack,
 	) {
+		probe::note_run(Op::Trsm);
 		plan.check(&tri, &rhs, &par);
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::Trsm, plan);
@@ -879,6 +889,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// is not column-major runs the scalar kernel on it as it is.
 	#[inline]
 	fn potrf_leaf_plan(&self, call: PotrfLeafCall, par: ParShape) -> LeafPlan {
+		probe::note_plan(Op::PotrfLeaf);
 		#[cfg(feature = "tuning")]
 		{
 			LeafPlan::with_forced_kernel(
@@ -897,6 +908,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 
 	/// The square roots of the pivots.
 	fn potrf_leaf_scratch(&self, plan: &LeafPlan) -> ScratchReq {
+		probe::note_scratch(Op::PotrfLeaf);
 		leaf_scratch::<T>(plan)
 	}
 
@@ -913,6 +925,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		par: Par<'_>,
 		stack: &mut MemStack,
 	) -> Result<LeafInfo, NonPositivePivot> {
+		probe::note_run(Op::PotrfLeaf);
 		plan.check(&a, &par);
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::PotrfLeaf, plan);
@@ -924,6 +937,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// The kernel of [`crate::swap`], at the `lu_swap` rate of `T`.
 	#[inline]
 	fn swap_rows_plan(&self, call: SwapRowsCall, par: ParShape) -> SwapPlan {
+		probe::note_plan(Op::SwapRows);
 		#[cfg(feature = "tuning")]
 		let _ = crate::tuning::current();
 		SwapPlan::new(
@@ -936,6 +950,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// Empty: a swap moves elements in place.
 	#[inline]
 	fn swap_rows_scratch(&self, _: &SwapPlan) -> ScratchReq {
+		probe::note_scratch(Op::SwapRows);
 		ScratchReq::EMPTY
 	}
 
@@ -952,6 +967,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		par: Par<'_>,
 		_: &mut MemStack,
 	) {
+		probe::note_run(Op::SwapRows);
 		plan.check(&mat, trans, &par);
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::SwapRows, plan);
@@ -964,6 +980,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 	/// backend is the reference, and a panel that is not column-major runs on `a` as it is.
 	#[inline]
 	fn lu_leaf_plan(&self, call: LuLeafCall, par: ParShape) -> LuLeafPlan {
+		probe::note_plan(Op::LuLeaf);
 		#[cfg(feature = "tuning")]
 		{
 			LuLeafPlan::with_kernel(
@@ -983,6 +1000,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 
 	/// Empty: the plan does not stage.
 	fn lu_leaf_scratch(&self, plan: &LuLeafPlan) -> ScratchReq {
+		probe::note_scratch(Op::LuLeaf);
 		lu_leaf_scratch::<T>(plan)
 	}
 
@@ -1001,6 +1019,7 @@ impl<T: ComplexField> Backend<T> for GenericBackend {
 		par: Par<'_>,
 		stack: &mut MemStack,
 	) -> usize {
+		probe::note_run(Op::LuLeaf);
 		plan.check(&a, start, end, trans, &par);
 		#[cfg(feature = "trace-plans")]
 		crate::trace::note(crate::trace::Primitive::LuLeaf, plan);

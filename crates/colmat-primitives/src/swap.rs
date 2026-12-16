@@ -132,6 +132,7 @@ impl SwapPlan {
 		trans: &[usize],
 		par: &Par<'_>,
 	) {
+		crate::probe_hooks::note_plan_check();
 		let SwapRowsCall {
 			m,
 			n,

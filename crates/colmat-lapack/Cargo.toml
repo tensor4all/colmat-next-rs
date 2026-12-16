@@ -31,5 +31,7 @@ trace-plans = ["std", "colmat-primitives/trace-plans"]
 # Run-time overrides for the §11.11 driver constants (`colmat_primitives::tuning`, #101).
 tuning = ["std", "colmat-primitives/tuning"]
 
+# Counts calls and driver plan builds (`colmat_primitives::probe`, #100).
+probe-counters = ["std", "colmat-primitives/probe-counters"]
 [lints]
 workspace = true

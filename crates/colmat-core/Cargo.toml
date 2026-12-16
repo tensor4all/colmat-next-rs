@@ -50,6 +50,11 @@ trace-plans = ["std", "colmat-primitives/trace-plans", "colmat-kernels/trace-pla
 # (`colmat_core::tuning`, #101). Off by default; without it nothing is parsed or compiled.
 tuning = ["std", "colmat-primitives/tuning", "colmat-kernels/tuning"]
 
+# Call counters for the per-call fixed cost (`colmat_primitives::probe`, #100). Off by default.
+probe-counters = ["std", "colmat-primitives/probe-counters", "colmat-kernels/probe-counters",
+	"colmat-lapack/probe-counters",
+]
+
 [lints]
 workspace = true
 

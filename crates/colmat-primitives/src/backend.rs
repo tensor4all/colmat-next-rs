@@ -433,6 +433,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		par: Par<'_>,
 		stack: &mut MemStack,
 	) {
+		crate::probe_hooks::note_prechecked(crate::probe_hooks::Op::Gemm);
 		self.gemm_run(
 			plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
 		)
@@ -545,6 +546,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		par: Par<'_>,
 		stack: &mut MemStack,
 	) {
+		crate::probe_hooks::note_prechecked(crate::probe_hooks::Op::Gemmt);
 		self.gemmt_run(
 			plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par, stack,
 		)
@@ -633,6 +635,7 @@ pub trait Backend<T: ComplexField>: Send + Sync {
 		par: Par<'_>,
 		stack: &mut MemStack,
 	) {
+		crate::probe_hooks::note_prechecked(crate::probe_hooks::Op::Trsm);
 		self.trsm_run(plan, tri, conj_tri, rhs, par, stack)
 	}
 

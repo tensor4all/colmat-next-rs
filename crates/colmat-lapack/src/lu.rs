@@ -401,6 +401,7 @@ impl LuPlan {
 		par: ParShape,
 		params: &LuParams,
 	) -> Self {
+		colmat_primitives::probe_hooks::note_driver_plan();
 		let size = Ord::min(nrows, ncols);
 		let leaf = leaf_width::<T>();
 		let lookahead_panel = lookahead_panel_limit();
@@ -908,6 +909,7 @@ fn run<'out, I: Index, T: ComplexField, B: Backend<T>>(
 		params,
 	)));
 	let width = par.degree().max(1);
+	colmat_primitives::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	#[cfg(feature = "trace-plans")]
 	colmat_primitives::trace::note(
@@ -1402,6 +1404,7 @@ pub fn lu_solve_in_place<I: Index, T: ComplexField, B: Backend<T>>(
 		(rhs.row_stride(), rhs.col_stride()),
 		par.shape(),
 	);
+	colmat_primitives::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(par.degree().max(1))));
 	let mut rhs = rhs;
 	let mut par = par;

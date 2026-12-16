@@ -273,6 +273,7 @@ pub fn matmul_with_scratch<
 		None => (ScratchReq::EMPTY, 1),
 	};
 	let bytes = req.caller_backed_bytes(width);
+	crate::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(width)));
 	let (region, _) = take_region(stack, bytes);
 	let stack = MemStack::new(region);

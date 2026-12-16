@@ -353,6 +353,7 @@ pub fn check_call<T>(
 	rhs: &MatMut<'_, T, usize, usize>,
 	par: &Par<'_>,
 ) {
+	crate::probe_hooks::note_plan_check();
 	let TrsmCall {
 		n,
 		k,
@@ -836,6 +837,7 @@ pub fn run_solve<T: ComplexField, B: Backend<T>>(
 	// before anything is written: a product of the recursion would find a short stack only
 	// after the blocks before it were solved
 	let req = solve_scratch(backend, plan);
+	crate::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(plan.width)));
 	let (region, _) = take_region(stack, req.caller_backed_bytes(plan.width));
 	run_solve_prechecked(
@@ -1420,6 +1422,7 @@ pub fn trsm_with_scratch<T: ComplexField, B: Backend<T>, N: Shape, K: Shape>(
 	let rhs = rhs.as_mat_mut();
 	precondition(tri.nrows(), tri.ncols(), rhs.nrows(), rhs.ncols());
 	let rhs = rhs.as_dyn_mut().as_dyn_stride_mut();
+	crate::probe_hooks::note_stack_check();
 	equator::assert!(trsm_fits(
 		backend,
 		triangular,

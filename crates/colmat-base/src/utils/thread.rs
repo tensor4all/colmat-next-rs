@@ -169,6 +169,8 @@ pub fn join_raw(
 					let half = n_threads / 2;
 					let ops = [Slot::new(op_a), Slot::new(op_b)];
 					super::team::note_split(2);
+					#[cfg(feature = "probe-counters")]
+					crate::probe::note_dispatch();
 					let _ =
 						team.split(&[n_threads - half, half], |c, child| {
 							// SAFETY: the split runs its callback once per child index
@@ -422,6 +424,8 @@ pub fn split(par: Par, sizes: &[usize], f: &(dyn Sync + Fn(usize, Par))) {
 		Par::Team(team) => {
 			if sizes.iter().sum::<usize>() <= team.size().get() {
 				super::team::note_split(sizes.len());
+				#[cfg(feature = "probe-counters")]
+				crate::probe::note_dispatch();
 				let _ = team.split(sizes, |c, child| {
 					f(c, Par::Team(child));
 				});
