@@ -306,6 +306,38 @@ mod team {
 		assert!(par_width_time(&Par::Seq, us(1_000_000), 1) == 1);
 	}
 
+	/// The gates at their edges: a team of two is a team, a cap of two allows a width of two, and
+	/// a region that pays at no width is rejected.
+	#[test]
+	#[cfg_attr(
+		miri,
+		ignore = "threadteam's pool calls foreign functions Miri does not support"
+	)]
+	fn the_gates_hold_at_a_width_of_two() {
+		use crate::utils::cost::{
+			Rate, join_pays, par_can_pay_time, par_width_time_upto,
+			par_width_upto,
+		};
+		let us = Duration::from_micros;
+		// 1 us of work per unit; a section costs 1 us, so 4 us pay for one and 2 us do not
+		let rate = Rate::compute(1000.0, 1000.0);
+		for degree in [2, 4] {
+			with_row(degree, &[(2, us(1)), (4, us(1))], |par| {
+				assert!(par_can_pay_time(&par, us(4), 1), "{degree}");
+				assert!(!par_can_pay_time(&par, us(2), 1), "{degree}");
+				assert!(join_pays::<f64>(&par, 4, rate, 1), "{degree}");
+				assert!(!join_pays::<f64>(&par, 2, rate, 1), "{degree}");
+				assert!(par_width_time_upto(&par, us(4), 1, 2) == 2);
+				assert!(par_width_time_upto(&par, us(4), 1, 1) == 1);
+				assert!(par_width_upto::<f64>(&par, 4, rate, 1, 2) == 2);
+				assert!(par_width_upto::<f64>(&par, 4, rate, 1, 1) == 1);
+				assert!(par_width_upto::<f64>(&par, 2, rate, 1, 2) == 1);
+			});
+		}
+		assert!(!par_can_pay_time(&Par::Seq, us(1_000_000), 1));
+		assert!(!join_pays::<f64>(&Par::Seq, 1_000_000, rate, 1));
+	}
+
 	/// `with_width` hands the region a sub-team of exactly that width, the whole token at its
 	/// degree or more, and `Seq` below two, and the parent keeps its width afterwards.
 	#[test]
