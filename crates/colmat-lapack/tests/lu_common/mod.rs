@@ -190,21 +190,10 @@ pub fn check_factor<T: Scalar>(f: &Factor<T>, values: &Mat<T>, ctx: &str) {
 		}
 	}
 	let c = scaled::<T>(2.0 * (size as f64 + 2.0));
+	let got = residuals(f, values);
 	for j in 0..n {
 		for i in 0..m {
-			let mut acc = (0.0, 0.0);
-			let mut mag = 0.0;
-			for k in 0..=i.min(j).min(size.saturating_sub(1)) {
-				if size == 0 {
-					break;
-				}
-				let (l, u) = (l_at(&f.lu, i, k), u_at(&f.lu, k, j));
-				acc.0 += l.0 * u.0 - l.1 * u.1;
-				acc.1 += l.0 * u.1 + l.1 * u.0;
-				mag += abs(l) * abs(u);
-			}
-			let a = values[(f.perm[i] as usize, j)].to_parts();
-			let res = abs((acc.0 - a.0, acc.1 - a.1));
+			let (res, mag) = got[i + m * j];
 			let bound = c * T::EPS * mag;
 			assert!(
 				res <= bound,
@@ -701,4 +690,45 @@ pub fn with_plan_rejects_another_plan<T: Scalar, B: Backend<T>>(backend: &B) {
 		attempt(&plan, 1) == (false, false),
 		"{name}: the right plan did not factor"
 	);
+}
+
+/// `|(P·A - L·U)[i, j]|` and `(|L|·|U|)[i, j]`, column-major. Column by column: each column of
+/// `L` scaled by `U[k, j]` is added for `k` ascending, so every entry sums its terms in the same
+/// order as the dot product `sum_k L[i, k]·U[k, j]` would, and gives the same bits.
+fn residuals<T: Scalar>(f: &Factor<T>, values: &Mat<T>) -> Vec<(f64, f64)> {
+	let (m, n) = (values.nrows(), values.ncols());
+	let size = m.min(n);
+	// `L` (unit diagonal, zero above) and its magnitudes, column-major, read once
+	let l: Vec<(f64, f64)> = (0..size)
+		.flat_map(|k| (0..m).map(move |i| (i, k)))
+		.map(|(i, k)| l_at(&f.lu, i, k))
+		.collect();
+	let l_abs: Vec<f64> = l.iter().map(|&x| abs(x)).collect();
+	let mut out = Vec::with_capacity(m * n);
+	let mut acc = vec![(0.0f64, 0.0f64); m];
+	let mut mag = vec![0.0f64; m];
+	for j in 0..n {
+		acc.fill((0.0, 0.0));
+		mag.fill(0.0);
+		for k in 0..size.min(j + 1) {
+			let u = u_at(&f.lu, k, j);
+			let u_abs = abs(u);
+			let col = &l[k * m + k..(k + 1) * m];
+			let col_abs = &l_abs[k * m + k..(k + 1) * m];
+			for ((a, g), (&x, &x_abs)) in acc[k..]
+				.iter_mut()
+				.zip(&mut mag[k..])
+				.zip(col.iter().zip(col_abs))
+			{
+				a.0 += x.0 * u.0 - x.1 * u.1;
+				a.1 += x.0 * u.1 + x.1 * u.0;
+				*g += x_abs * u_abs;
+			}
+		}
+		for i in 0..m {
+			let a = values[(f.perm[i] as usize, j)].to_parts();
+			out.push((abs((acc[i].0 - a.0, acc[i].1 - a.1)), mag[i]));
+		}
+	}
+	out
 }

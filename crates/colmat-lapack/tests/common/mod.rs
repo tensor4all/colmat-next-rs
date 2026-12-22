@@ -10,9 +10,7 @@ use colmat_lapack::cholesky::{
 	llt_solve_in_place_scratch,
 };
 use colmat_primitives::Backend;
-use colmat_primitives::conformance::{
-	PotrfLeafBound, Rng, Scalar, abs, potrf_leaf_residual,
-};
+use colmat_primitives::conformance::{PotrfLeafBound, Rng, Scalar, abs};
 use colmat_primitives::potrf::Regularization;
 use colmat_traits::ComplexField;
 use colmat_traits::math_utils::*;
@@ -133,6 +131,7 @@ pub fn check_factor<T: Scalar>(
 ) {
 	let n = l.nrows();
 	let c = PotrfLeafBound::default_c(n);
+	let got = lower_residuals(l, values, c);
 	for j in 0..n {
 		for i in 0..j {
 			let (re, im) = l[(i, j)].to_parts();
@@ -156,8 +155,7 @@ pub fn check_factor<T: Scalar>(
 			if i == j && regularized.contains(&j) {
 				continue;
 			}
-			let (res, bound) =
-				potrf_leaf_residual(|r, k| l[(r, k)], values[(i, j)], i, j, c);
+			let (res, bound) = got[i + n * j];
 			assert!(
 				res <= bound,
 				"{ctx}: ({i}, {j}) residual {res:e} > {bound:e}"
@@ -612,4 +610,64 @@ pub fn with_plan_rejects_another_plan<T: Scalar, B: Backend<T>>(backend: &B) {
 		attempt(&plan, 1) == (false, false),
 		"{name}: the right plan did not factor"
 	);
+}
+
+/// The residual of every entry of the lower triangle of `L·Lᴴ - A` and its bound with the margin
+/// `c`, column-major (zero above the diagonal): what `potrf_leaf_residual` gives entry by entry.
+/// Column by column: column `k` of `L` scaled by `conj(L[j, k])` is added for `k` ascending, so
+/// every entry sums its terms in the same order as that helper and gives the same bits.
+fn lower_residuals<T: Scalar>(
+	l: &Mat<T>,
+	values: &Mat<T>,
+	c: f64,
+) -> Vec<(f64, f64)> {
+	let n = l.nrows();
+	// `L`'s lower triangle and its magnitudes, column-major, read once
+	let parts: Vec<(f64, f64)> = (0..n)
+		.flat_map(|k| (0..n).map(move |i| (i, k)))
+		.map(|(i, k)| {
+			if i >= k {
+				l[(i, k)].to_parts()
+			} else {
+				(0.0, 0.0)
+			}
+		})
+		.collect();
+	let mags: Vec<f64> = parts.iter().map(|&x| abs(x)).collect();
+	let mut out = vec![(0.0f64, 0.0f64); n * n];
+	let mut acc = vec![(0.0f64, 0.0f64); n];
+	let mut mag = vec![0.0f64; n];
+	for j in 0..n {
+		acc[j..].fill((0.0, 0.0));
+		mag[j..].fill(0.0);
+		for k in 0..=j {
+			let (mr, mi) = parts[j + n * k];
+			let m_abs = mags[j + n * k];
+			let col = &parts[n * k + j..n * (k + 1)];
+			let col_abs = &mags[n * k + j..n * (k + 1)];
+			for ((a, g), (&(lr, li), &l_abs)) in acc[j..]
+				.iter_mut()
+				.zip(&mut mag[j..])
+				.zip(col.iter().zip(col_abs))
+			{
+				// l_ik · conj(l_jk)
+				a.0 += lr * mr + li * mi;
+				a.1 += li * mr - lr * mi;
+				*g += l_abs * m_abs;
+			}
+		}
+		for i in j..n {
+			let a = values[(i, j)].to_parts();
+			let res = abs((acc[i].0 - a.0, acc[i].1 - a.1));
+			let mut bound = c * T::EPS * mag[i];
+			if T::EPS == f64::EPSILON {
+				bound *= 2.0;
+			}
+			if !T::IS_REAL {
+				bound *= 2.0;
+			}
+			out[i + n * j] = (res, bound);
+		}
+	}
+	out
 }
