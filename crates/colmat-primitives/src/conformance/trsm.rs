@@ -4,7 +4,7 @@
 //! The residual bound and the triangles are described in the [suite's
 //! documentation](crate::conformance).
 
-use super::{Rng, Scalar, abs, trsm_stack};
+use super::{C, Rng, Scalar, abs, trsm_stack};
 use crate::backend::{Backend, TrsmCall};
 use crate::trsm::{Triangular, trsm_scratch, trsm_with_scratch};
 use crate::{Conj, Mat, Par, ParShape};
@@ -261,6 +261,12 @@ pub fn trsm_residual<T: Scalar>(
 		acc.1 += ap.0 * xp.1 + ap.1 * xp.0;
 		mag += abs(ap) * abs(xp);
 	}
+	close_residual(acc, mag, b, c)
+}
+
+/// The residual and its bound from the sum `acc` of a row's products and the sum `mag` of their
+/// moduli.
+fn close_residual<T: Scalar>(acc: C, mag: f64, b: T, c: f64) -> (f64, f64) {
 	let b = b.to_parts();
 	let res = abs((acc.0 - b.0, acc.1 - b.1));
 	let mut bound = c * T::EPS * (mag + abs(b));
@@ -271,6 +277,78 @@ pub fn trsm_residual<T: Scalar>(
 		bound *= 2.0;
 	}
 	(res, bound)
+}
+
+/// `op(A)` of a solve, column-major, as separate `f64` parts with the modulus of every element.
+struct OpParts {
+	triangular: Triangular,
+	n: usize,
+	re: Vec<f64>,
+	im: Vec<f64>,
+	modulus: Vec<f64>,
+}
+
+impl OpParts {
+	fn new<T: Scalar>(
+		triangular: Triangular,
+		conj: Conj,
+		n: usize,
+		a: impl Fn(usize, usize) -> T,
+	) -> Self {
+		let parts = || {
+			(0..n * n).map(|ip| op_entry(triangular, conj, &a, ip % n, ip / n))
+		};
+		Self {
+			triangular,
+			n,
+			re: parts().map(|v| v.0).collect(),
+			im: parts().map(|v| v.1).collect(),
+			modulus: parts().map(abs).collect(),
+		}
+	}
+
+	/// [`trsm_residual`] of every row of one column of the solution, bit for bit: the same sums
+	/// in the same order, taken along the columns of the triangle.
+	fn residuals<T: Scalar>(
+		&self,
+		x: &[T],
+		b: &[T],
+		c: f64,
+	) -> Vec<(f64, f64)> {
+		let n = self.n;
+		let (mut re, mut im, mut mag) = (
+			alloc::vec![0.0; n],
+			alloc::vec![0.0; n],
+			alloc::vec![0.0; n],
+		);
+		for (p, xp) in x.iter().enumerate() {
+			let xp = xp.to_parts();
+			let x_abs = abs(xp);
+			// the rows whose sum has a term in column `p`
+			let rows = if self.triangular.is_lower() {
+				p..n
+			} else {
+				0..p + 1
+			};
+			let col = rows.start + n * p..rows.end + n * p;
+			let a = self.re[col.clone()]
+				.iter()
+				.zip(&self.im[col.clone()])
+				.zip(&self.modulus[col]);
+			let sums = re[rows.clone()]
+				.iter_mut()
+				.zip(&mut im[rows.clone()])
+				.zip(&mut mag[rows]);
+			for (((re, im), mag), ((ar, ai), a_abs)) in sums.zip(a) {
+				*re += ar * xp.0 - ai * xp.1;
+				*im += ar * xp.1 + ai * xp.0;
+				*mag += a_abs * x_abs;
+			}
+		}
+		(0..n)
+			.map(|i| close_residual((re[i], im[i]), mag[i], b[i], c))
+			.collect()
+	}
 }
 
 /// The column stride, in elements, of a right-hand side whose columns all start in one L1 set
@@ -353,22 +431,12 @@ fn check<T: Scalar, B: Backend<T>>(
 		core::any::type_name::<T>(),
 		reason.unwrap_or("the default")
 	);
-	let a_vals = a_vals.as_slice();
+	let op = OpParts::new(triangular, conj, n, |r, c| a_vals[r + n * c]);
 	for j in 0..k {
 		// the solution's column, read from its buffer once rather than once per term
 		let x: Vec<T> = (0..n).map(|p| b.get(p, j)).collect();
-		let x = x.as_slice();
-		for i in 0..n {
-			let (res, bound) = trsm_residual(
-				triangular,
-				conj,
-				n,
-				|r, c| a_vals[r + n * c],
-				|p| x[p],
-				b_vals[i + n * j],
-				i,
-				c,
-			);
+		let residuals = op.residuals(&x, &b_vals[n * j..n * (j + 1)], c);
+		for (i, (res, bound)) in residuals.into_iter().enumerate() {
 			assert!(
 				res <= bound,
 				"{ctx}: ({i}, {j}) residual {res:e} > {bound:e} (a NaN is a read outside the \
@@ -724,6 +792,8 @@ pub fn trsm_is_within_the_bound_across_widths_with<T: Scalar, B: Backend<T>>(
 		let a = lower::<T>(&mut rng, n);
 		let b = Mat::<T>::from_fn(n, k, |_, _| rng.scalar());
 		let aliased = s == 1;
+		let op =
+			OpParts::new(Triangular::Lower, Conj::Yes, n, |r, c| a[(r, c)]);
 		let seq = team_trsm(backend, &a, &b, 1, false, aliased);
 		for width in 1..=8 {
 			for stacked in [false, true] {
@@ -738,17 +808,10 @@ pub fn trsm_is_within_the_bound_across_widths_with<T: Scalar, B: Backend<T>>(
 				tally.add(reason);
 				let mut differ = 0usize;
 				for j in 0..k {
-					for i in 0..n {
-						let (res, bound) = trsm_residual(
-							Triangular::Lower,
-							Conj::Yes,
-							n,
-							|r, c| a[(r, c)],
-							|p| got[(p, j)],
-							b[(i, j)],
-							i,
-							c,
-						);
+					let x: Vec<T> = (0..n).map(|p| got[(p, j)]).collect();
+					let rhs: Vec<T> = (0..n).map(|p| b[(p, j)]).collect();
+					let residuals = op.residuals(&x, &rhs, c);
+					for (i, (res, bound)) in residuals.into_iter().enumerate() {
 						assert!(
 							res <= bound,
 							"{name} {n}x{k} width {width} stacked {stacked} c = {c} ({}) ({i}, \
