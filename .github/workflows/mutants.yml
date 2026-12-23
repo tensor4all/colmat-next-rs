@@ -4,16 +4,19 @@ name: Mutants
 # Weekly and on demand; not a merge gate and not part of `ci-gate`.
 # - `colmat-traits`: a mutant that survives fails this run: add a test that kills it, or exclude
 #   it in `.cargo/mutants.toml` with the reason.
-# - `colmat-base`, `colmat-primitives`, `colmat-kernels`, `colmat-lapack` and `colmat-core`: reported, not yet
-#   required to be clean (#12): the job does not fail on surviving mutants while the view tests
-#   are being strengthened. It is sharded so that each shard fits the job timeout. Each mutant
-#   runs the tests of the whole workspace, so a mutant of `colmat-base` or `colmat-primitives` is
-#   still checked by the product tests in `colmat-kernels`, as it was before the crates were
-#   split (#60, steps 1 and 2).
-#   The test timeout has a floor of 300 s (#68): cargo-mutants times its unmutated baseline on
-#   `colmat-base` alone (about 1 s), while each mutant runs the whole workspace (over 70 s since
-#   the conformance suites, #65 and #67), so the auto-set timeout of 20 s would record every
-#   mutant that no test catches early, surviving ones included, as a timeout.
+# - `colmat-base`, `colmat-primitives`, `colmat-kernels`, `colmat-lapack` and `colmat-core`: reported, not
+#   required to be clean: the job does not fail on surviving mutants. Each mutant runs the tests
+#   of the whole workspace, so a mutant of `colmat-base` or `colmat-primitives` is still checked by
+#   the product tests in `colmat-kernels`, as it was before the crates were split (#60).
+#   One run does not have the time for all of them, so a pass over them spans several weekly runs
+#   (#107): each run skips the mutants that earlier runs of the pass have tested, and saves the
+#   state of the pass as the artifact `mutants-pass` (`.github/scripts/mutants_pass.py`). The job
+#   summary counts the mutants skipped, tested and left. `workflow_dispatch` starts a new pass,
+#   unless told to continue.
+#   The test timeout is given (600 s) and not derived from a baseline: that baseline ran only the
+#   packages of the shard's mutants, while each mutant runs the whole workspace (#68, #107). The
+#   unmutated tests run once, before the shards: on a tree that fails them, every mutant would
+#   count as caught.
 # The lists of results are uploaded as artifacts.
 
 on:
@@ -21,6 +24,15 @@ on:
     # Sunday 18:00 UTC = Monday 03:00 JST.
     - cron: "0 18 * * 0"
   workflow_dispatch:
+    inputs:
+      continue_pass:
+        description: "colmat-base to colmat-core: continue the current pass instead of starting a new one"
+        type: boolean
+        default: false
+      minutes:
+        description: "colmat-base to colmat-core: minutes each shard tests mutants for"
+        type: number
+        default: 280
 
 concurrency:
   group: mutants
@@ -28,6 +40,8 @@ concurrency:
 
 permissions:
   contents: read
+  # to download the artifacts of earlier runs
+  actions: read
 
 jobs:
   mutants:
@@ -57,8 +71,68 @@ jobs:
           name: mutants.out
           path: mutants.out
 
+  # What the shards of `mutants-core` skip, and the one run of the unmutated tests.
+  mutants-prepare:
+    name: cargo-mutants (state of the pass)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Unmutated tests
+        env:
+          PROPTEST_RNG_SEED: "20261120"
+          PROPTEST_CASES: "1024"
+        run: cargo test --workspace --profile ci
+      # The newest run on `main` that saved a state. The first run of the first pass takes the
+      # results of the shards of an earlier run instead.
+      - name: Results of the earlier runs
+        if: ${{ github.event_name == 'schedule' || inputs.continue_pass }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          runs=$(gh run list --workflow mutants.yml --branch main --status completed \
+            --limit 20 --json databaseId --jq '.[].databaseId')
+          for pattern in 'mutants-pass' 'mutants-core-*.out'; do
+            for run in $runs; do
+              names=$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts?per_page=100" \
+                --jq '.artifacts[] | select(.expired | not) | .name')
+              if grep -q "^${pattern%%\**}" <<< "$names"; then
+                echo "Continuing from run $run ($pattern)"
+                gh run download "$run" --pattern "$pattern" --dir previous
+                exit 0
+              fi
+            done
+          done
+          echo "No earlier results: a new pass"
+      - name: What to skip
+        run: |
+          set -euo pipefail
+          mkdir -p previous
+          cargo mutants --list -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack \
+            -p colmat-core > list.txt
+          python3 .github/scripts/mutants_pass.py prepare --list list.txt --previous previous \
+            --state state --mutants-out mutants.out | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mutants-prepared
+          path: |
+            list.txt
+            state
+            mutants.out
+          if-no-files-found: error
+
   mutants-core:
     name: cargo-mutants (colmat-base to colmat-core, shard ${{ matrix.shard }}/8)
+    needs: mutants-prepare
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
@@ -74,18 +148,63 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: mutants-prepared
+      # `timeout` stops the shard before the job's own limit, so that the job ends normally with
+      # the results it has. Exit codes: 2, missed mutants; 3, timed-out mutants; 124, stopped by
+      # `timeout`. Any other failure is one of the job. `round-robin` spreads the crates over the
+      # shards; the shards are cut from the mutants that are left, the same list on each.
       - name: Mutants (reported, not gating)
         env:
           PROPTEST_RNG_SEED: "20261120"
           PROPTEST_CASES: "1024"
+          MINUTES: ${{ inputs.minutes || 280 }}
         run: |
-          cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core \
-            --test-workspace=true --profile ci --jobs 2 --minimum-test-timeout 300 \
-            --shard ${{ matrix.shard }}/8 \
-            || echo "::warning::colmat-base to colmat-core: surviving or timed-out mutants (see the artifact)"
+          code=0
+          timeout --signal=INT --kill-after=5m "${MINUTES}m" \
+            cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core \
+              --test-workspace=true --profile ci --jobs 2 --baseline=skip --timeout 600 \
+              --iterate --shard ${{ matrix.shard }}/8 --sharding round-robin \
+            || code=$?
+          case $code in
+            0) ;;
+            2 | 3) echo "::warning::colmat-base to colmat-core: surviving or timed-out mutants (see the summary)" ;;
+            124) echo "::notice::stopped after $MINUTES minutes; a later run continues the pass" ;;
+            *) exit "$code" ;;
+          esac
       - name: Upload results
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: mutants-core-${{ matrix.shard }}.out
           path: mutants.out
+
+  mutants-summary:
+    name: cargo-mutants (summary of the pass)
+    needs: [mutants-prepare, mutants-core]
+    # also when a shard failed or was cancelled: its results so far count
+    if: ${{ always() && needs.mutants-prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mutants-prepared
+          path: prepared
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-core-*.out
+          path: shards
+      - name: Summary
+        run: |
+          set -euo pipefail
+          mkdir -p shards
+          python3 .github/scripts/mutants_pass.py finish --list prepared/list.txt \
+            --state prepared/state --shards shards --out pass | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mutants-pass
+          path: pass
+          if-no-files-found: error
