@@ -180,6 +180,8 @@ use crate::{Accum, Conj, Mat, Par, ParShape};
 extern crate std;
 use alloc::format;
 use alloc::vec::Vec;
+#[cfg(feature = "threadteam")]
+use colmat_base::test_support::team_widths;
 use colmat_base::test_support::{Strided, layouts};
 use colmat_traits::{Complex, ComplexField, c32, c64};
 use dyn_stack::StackReq;
@@ -804,7 +806,7 @@ pub fn gemm_is_reproducible_per_width<T: Scalar, B: Backend<T>>(backend: &B) {
 	for (m, n, k) in team_shapes::<T>() {
 		let a = Mat::<T>::from_fn(m, k, |_, _| rng.scalar());
 		let b = Mat::<T>::from_fn(k, n, |_, _| rng.scalar());
-		for width in 1..=8 {
+		for width in team_widths() {
 			for stacked in [false, true] {
 				let first = team_product(backend, &a, &b, width, stacked);
 				let again = team_product(backend, &a, &b, width, stacked);
@@ -848,7 +850,7 @@ pub fn gemm_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 			alpha,
 		);
 		let seq = team_product(backend, &a, &b, 1, false);
-		for width in 1..=8 {
+		for width in team_widths() {
 			for stacked in [false, true] {
 				let got = team_product(backend, &a, &b, width, stacked);
 				let (mut differ, mut worst) = (0usize, 0.0f64);

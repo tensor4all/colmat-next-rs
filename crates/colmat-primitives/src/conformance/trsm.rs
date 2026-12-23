@@ -11,6 +11,8 @@ use crate::{Conj, Mat, Par, ParShape};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::vec::Vec;
+#[cfg(feature = "threadteam")]
+use colmat_base::test_support::team_widths;
 use colmat_base::test_support::{Strided, layouts};
 use dyn_stack::{MemBuffer, MemStack};
 
@@ -741,7 +743,7 @@ pub fn trsm_is_reproducible_per_width<T: Scalar, B: Backend<T>>(backend: &B) {
 		let a = lower::<T>(&mut rng, n);
 		let b = Mat::<T>::from_fn(n, k, |_, _| rng.scalar());
 		let aliased = s == 1;
-		for width in 1..=8 {
+		for width in team_widths() {
 			for stacked in [false, true] {
 				let first = team_trsm(backend, &a, &b, width, stacked, aliased);
 				let again = team_trsm(backend, &a, &b, width, stacked, aliased);
@@ -795,7 +797,7 @@ pub fn trsm_is_within_the_bound_across_widths_with<T: Scalar, B: Backend<T>>(
 		let op =
 			OpParts::new(Triangular::Lower, Conj::Yes, n, |r, c| a[(r, c)]);
 		let seq = team_trsm(backend, &a, &b, 1, false, aliased);
-		for width in 1..=8 {
+		for width in team_widths() {
 			for stacked in [false, true] {
 				let got = team_trsm(backend, &a, &b, width, stacked, aliased);
 				let (c, reason) = bound.c(&TrsmCase {

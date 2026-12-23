@@ -3,6 +3,7 @@
 //! depend on).
 #![allow(dead_code)]
 
+use colmat_base::test_support::team_widths;
 use colmat_base::{Mat, Par, ParShape};
 use colmat_lapack::cholesky::{
 	LltBlocking, LltError, LltInfo, LltPlan, llt_in_place,
@@ -204,7 +205,7 @@ pub fn factors_on_teams<T: Scalar, B: Backend<T>>(backend: &B) {
 	let mut rng = Rng(0xc402);
 	for n in [200usize, 513] {
 		let values = hermitian::<T>(&mut rng, n);
-		for width in 2..=8 {
+		for width in team_widths().filter(|&w| w > 1) {
 			let (r1, l1) = factor(
 				backend,
 				&values,

@@ -7,6 +7,8 @@ use crate::gemmt::{Triangle, gemmt_scratch, gemmt_with_scratch};
 use crate::{Accum, Conj, Mat, Par, ParShape};
 use alloc::format;
 use alloc::vec::Vec;
+#[cfg(feature = "threadteam")]
+use colmat_base::test_support::team_widths;
 use colmat_base::test_support::{Strided, layouts};
 use dyn_stack::{MemBuffer, MemStack};
 
@@ -419,7 +421,7 @@ pub fn gemmt_is_reproducible_per_width<T: Scalar, B: Backend<T>>(backend: &B) {
 	for (n, k) in gemmt_team_shapes() {
 		let a = Mat::<T>::from_fn(n, k, |_, _| rng.scalar());
 		let b = Mat::<T>::from_fn(n, k, |_, _| rng.scalar());
-		for width in 1..=8 {
+		for width in team_widths() {
 			for stacked in [false, true] {
 				let first = team_gemmt(backend, &a, &b, width, stacked);
 				let again = team_gemmt(backend, &a, &b, width, stacked);
@@ -463,7 +465,7 @@ pub fn gemmt_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 			alpha,
 		);
 		let seq = team_gemmt(backend, &a, &b, 1, false);
-		for width in 1..=8 {
+		for width in team_widths() {
 			for stacked in [false, true] {
 				let got = team_gemmt(backend, &a, &b, width, stacked);
 				let mut differ = 0usize;
