@@ -749,7 +749,10 @@ fn with_marked_team(width: usize, f: impl FnOnce(Par<'_>)) {
 			marked.fetch_add(1, Ordering::Relaxed);
 		});
 		assert_eq!(marked.load(Ordering::Relaxed), width);
-		f(Par::Team(team))
+		f(Par::Team(team.reborrow()));
+		// The threads outlive the team: unmark them, or one that first goes to sleep once the
+		// team is released is counted in the next team's calls.
+		team.run(|_, _| PARTICIPANT.with(|p| p.set(false)));
 	})
 	.expect("a team token");
 }
