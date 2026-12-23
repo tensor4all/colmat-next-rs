@@ -117,8 +117,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p previous
-          cargo mutants --list -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack \
-            -p colmat-core > list.txt
+          cargo mutants --list --colors never -p colmat-base -p colmat-primitives -p colmat-kernels \
+            -p colmat-lapack -p colmat-core > list.txt
           python3 .github/scripts/mutants_pass.py prepare --list list.txt --previous previous \
             --state state --mutants-out mutants.out | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
@@ -151,9 +151,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: mutants-prepared
-      # `timeout` stops the shard before the job's own limit, so that the job ends normally with
-      # the results it has. Exit codes: 2, missed mutants; 3, timed-out mutants; 124, stopped by
-      # `timeout`. Any other failure is one of the job. `round-robin` spreads the crates over the
+      # `mutants_pass.py run` stops the shard before the job's own limit, so that the job ends normally with
+      # the results it has. Exit codes: 2, missed mutants; 3, timed-out mutants; 124, stopped
+      # after its time. Any other failure is one of the job. `round-robin` spreads the crates over the
       # shards; the shards are cut from the mutants that are left, the same list on each.
       - name: Mutants (reported, not gating)
         env:
@@ -162,7 +162,7 @@ jobs:
           MINUTES: ${{ inputs.minutes || 280 }}
         run: |
           code=0
-          timeout --signal=INT --kill-after=5m "${MINUTES}m" \
+          python3 .github/scripts/mutants_pass.py run --minutes "$MINUTES" -- \
             cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core \
               --test-workspace=true --profile ci --jobs 2 --baseline=skip --timeout 600 \
               --iterate --shard ${{ matrix.shard }}/8 --sharding round-robin \
