@@ -13,7 +13,7 @@ name: Mutants
 #   state of the pass as the artifact `mutants-pass` (`.github/scripts/mutants_pass.py`). The job
 #   summary counts the mutants skipped, tested and left. `workflow_dispatch` starts a new pass,
 #   unless told to continue.
-#   The test timeout is given (600 s) and not derived from a baseline: that baseline ran only the
+#   The test timeout is given (900 s) and not derived from a baseline: that baseline ran only the
 #   packages of the shard's mutants, while each mutant runs the whole workspace (#68, #107). The
 #   unmutated tests run once, before the shards: on a tree that fails them, every mutant would
 #   count as caught.
@@ -164,7 +164,7 @@ jobs:
           code=0
           python3 .github/scripts/mutants_pass.py run --minutes "$MINUTES" -- \
             cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core \
-              --test-workspace=true --profile ci --jobs 2 --baseline=skip --timeout 600 \
+              --test-workspace=true --profile ci --jobs 2 --baseline=skip --timeout 900 \
               --iterate --shard ${{ matrix.shard }}/8 --sharding round-robin \
             || code=$?
           case $code in
