@@ -4,7 +4,8 @@
 # colmat-rs entries at tiny orders on one thread, in ABBA order (this repository, colmat-rs,
 # colmat-rs, this repository; each record tagged with its `pass`), so that a disturbance during
 # one pass shows as a spread. Writes every record (JSONL) to `$1` (default `f2.jsonl`), then
-# prints the table (`table.sh`) and the prediction (`predict.sh`). Needs `jq`.
+# prints the table (`table.sh`), the prediction (`predict.sh`) and the paired driver cells
+# (`paired.sh`). Needs `jq`.
 #
 # Run it on an idle host, with nothing else measuring or building.
 set -euo pipefail
@@ -30,3 +31,5 @@ F2_REVISION=$rev "$ours" | tag 2 >> "$out"
 "$here/table.sh" "$out"
 echo
 "$here/predict.sh" "$out"
+echo
+"$here/paired.sh" "$out"
