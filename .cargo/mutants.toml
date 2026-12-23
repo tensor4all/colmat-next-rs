@@ -16,6 +16,16 @@ exclude_re = [
   # the x86-64 runner none of its mutants changes the build (#68). Its replacement by `false`
   # is equivalent on aarch64 too: the fallback path agrees with the NEON path on the lane order.
   "neon_pairs",
+  # Not compiled where this runs: `pays_at` of `utils/cost.rs` is `cfg(not(feature =
+  # "threadteam"))`, and every build of the run enables that feature; `threadteam::pays_at` takes
+  # its place (#107).
+  "cost\\.rs:.*(replace pays_at -> | in pays_at$)",
+  # On a tie both branches of `fmin` return the same value (#107).
+  "cost\\.rs:.*replace < with <= in fmin$",
+  # The `||` guards an early return of 1. Without it, `par_width_team` finds no width that pays (a
+  # `max` below 2 leaves no width to try, and what does not pay at the cheapest width pays at
+  # none), and `par_width_upto` ends there: 1 again (#107).
+  "cost\\.rs:.*replace \\|\\| with && in par_width_(team|upto)$",
   # Not product code: the team gate and the dispatch counters of `utils/team.rs` exist for tests
   # only. They were `cfg(test)`, which cargo-mutants skips; since #60 step 1 they are also
   # compiled under `colmat-base`'s `test-support` feature for the tests of `colmat-core`.
