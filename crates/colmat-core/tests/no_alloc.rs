@@ -2,7 +2,7 @@
 //! the call allocates nothing, on any thread (design document §11, "Workspace checks").
 //!
 //! A counting global allocator counts the allocations of the participating threads: the test's
-//! own thread and the members of the team, which the pool marks when it starts them. (Counting
+//! own thread and the members of the team, which are marked once the team is formed. (Counting
 //! every thread of the process is not reliable: the test harness's own thread allocates at
 //! times.) Each check builds its inputs and its team first, then counts across the call only, at
 //! first use and on repeated calls of growing shape.
@@ -733,48 +733,28 @@ fn native_lu_allocates_nothing_from_the_first_call() {
 fn with_marked_team(width: usize, f: impl FnOnce(Par<'_>)) {
 	let pool = threadteam::Pool::builder()
 		.threads(width)
-		.on_start(|_| PARTICIPANT.with(|p| p.set(true)))
 		.acquire_timeout(std::time::Duration::from_secs(30))
 		.build()
 		.expect("a pool");
 	let team = pool.into_team(width).expect("an idle pool");
 	let mut exec = team.exec(width);
 	exec.team(|mut team| {
-		// A member allocates the first time it goes idle after the pool starts it: on Apple
-		// targets, `std` boxes the pthread mutex and condvar of the worker's sleep lazily (64 and
-		// 48 bytes, measured with threadteam 0.6.0 and Rust 1.96.0; none on Linux). That is not
-		// something a call does. Let every member pass that point before counting.
-		team.reborrow().run(|_, _| {});
-		wait_until_quiet();
-		f(Par::Team(team))
+		// Mark the threads of the team, not every worker of the pool: the caller is a
+		// participant, so one of the `width` workers is spare. It allocates when it first goes
+		// to sleep in Rayon (on Apple targets `std` boxes the pthread mutex and condvar lazily,
+		// 64 and 48 bytes), at a moment that depends on the load of the host (#41).
+		let marked = AtomicUsize::new(0);
+		team.reborrow().run(|_, _| {
+			PARTICIPANT.with(|p| p.set(true));
+			marked.fetch_add(1, Ordering::Relaxed);
+		});
+		assert_eq!(marked.load(Ordering::Relaxed), width);
+		f(Par::Team(team.reborrow()));
+		// The threads outlive the team: unmark them, or one that first goes to sleep once the
+		// team is released is counted in the next team's calls.
+		team.run(|_, _| PARTICIPANT.with(|p| p.set(false)));
 	})
 	.expect("a team token");
-}
-
-/// Waits until the participants have allocated nothing for `QUIET` consecutive windows.
-///
-/// A fixed sleep is not enough (#41): on a loaded host a member may not be scheduled before
-/// the sleep ends, and its one-time set-up then lands inside a counted call. Several quiet
-/// windows in a row, instead of one, make it unlikely that a member which has not run yet passes
-/// for quiet. On Linux, where the set-up does not allocate, the first windows already are.
-#[cfg(feature = "threadteam")]
-fn wait_until_quiet() {
-	const WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
-	const QUIET: u32 = 4;
-	let deadline =
-		std::time::Instant::now() + std::time::Duration::from_secs(30);
-	let mut quiet = 0;
-	while quiet < QUIET {
-		if allocations(|| std::thread::sleep(WINDOW)) == 0 {
-			quiet += 1;
-		} else {
-			quiet = 0;
-		}
-		assert!(
-			std::time::Instant::now() < deadline,
-			"the team kept allocating while idle for 30 s"
-		);
-	}
 }
 
 #[test]

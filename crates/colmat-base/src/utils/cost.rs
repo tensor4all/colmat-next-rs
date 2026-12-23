@@ -856,6 +856,35 @@ mod tests {
 		);
 	}
 
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn min_dispatch_cost_of_a_team_of_two_is_its_cost() {
+		let costs = threadteam::DispatchCosts::for_class(
+			threadteam::HostClass::Generic,
+		)
+		.with(
+			threadteam::DispatchKind::Team,
+			threadteam::WidthCosts::flat(Duration::from_micros(5)),
+		);
+		assert_eq!(
+			ParShape::Team(nz(2), costs).min_dispatch_cost(),
+			Duration::from_micros(5)
+		);
+	}
+
+	/// Twice the largest width threadteam measures for the host's class, at most the degree.
+	#[test]
+	fn a_region_is_capped_at_twice_the_measured_width() {
+		let cap = match HostClass::detect() {
+			HostClass::X86_64Avx512 => 16,
+			HostClass::X86_64Avx2 => 128,
+			_ => 12,
+		};
+		assert_eq!(max_region_width(1000), cap);
+		assert_eq!(max_region_width(cap), cap);
+		assert_eq!(max_region_width(3), 3);
+	}
+
 	#[test]
 	fn pays_is_the_multiple_of_the_cost() {
 		let d = Duration::from_micros(2);

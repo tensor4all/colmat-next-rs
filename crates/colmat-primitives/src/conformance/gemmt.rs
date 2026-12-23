@@ -1,7 +1,7 @@
 //! The checks of the triangular-output product ([`Backend::gemmt_run`], #66), in the form of the
 //! matrix product's.
 
-use super::{Rng, Scalar, abs, gemmt_stack, reference};
+use super::{Rng, Scalar, abs, gemmt_stack, reference_columns};
 use crate::backend::{Backend, GemmtCall};
 use crate::gemmt::{Triangle, gemmt_scratch, gemmt_with_scratch};
 use crate::{Accum, Conj, Mat, Par, ParShape};
@@ -138,6 +138,16 @@ fn check<T: Scalar, B: Backend<T>>(
 		 {conj_rhs:?}",
 		core::any::type_name::<T>()
 	);
+	let want = reference_columns(
+		(n, n, k),
+		|i, j| dst_vals[i + n * j],
+		accum,
+		|i, p| lhs_vals[i + n * p],
+		conj_lhs,
+		|p, j| rhs_vals[p + k * j],
+		conj_rhs,
+		alpha,
+	);
 	for j in 0..n {
 		for i in 0..n {
 			let got = dst.get(i, j);
@@ -150,16 +160,7 @@ fn check<T: Scalar, B: Backend<T>>(
 				);
 				continue;
 			}
-			let (want, bound) = reference(
-				dst_vals[i + n * j],
-				accum,
-				|p| lhs_vals[i + n * p],
-				conj_lhs,
-				|p| rhs_vals[p + k * j],
-				conj_rhs,
-				alpha,
-				k,
-			);
+			let (want, bound) = want[i + n * j];
 			let got = got.to_parts();
 			let err = abs((got.0 - want.0, got.1 - want.1));
 			assert!(
@@ -451,6 +452,16 @@ pub fn gemmt_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 	for (n, k) in gemmt_team_shapes() {
 		let a = Mat::<T>::from_fn(n, k, |_, _| rng.scalar());
 		let b = Mat::<T>::from_fn(n, k, |_, _| rng.scalar());
+		let want = reference_columns(
+			(n, n, k),
+			|_, _| zero,
+			Accum::Replace,
+			|i, p| a[(i, p)],
+			Conj::No,
+			|p, j| b[(j, p)],
+			Conj::Yes,
+			alpha,
+		);
 		let seq = team_gemmt(backend, &a, &b, 1, false);
 		for width in 1..=8 {
 			for stacked in [false, true] {
@@ -466,16 +477,7 @@ pub fn gemmt_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 							);
 							continue;
 						}
-						let (w, bound) = reference(
-							zero,
-							Accum::Replace,
-							|p| a[(i, p)],
-							Conj::No,
-							|p| b[(j, p)],
-							Conj::Yes,
-							alpha,
-							k,
-						);
+						let (w, bound) = want[i + n * j];
 						let g = got[(i, j)].to_parts();
 						let err = abs((g.0 - w.0, g.1 - w.1));
 						assert!(

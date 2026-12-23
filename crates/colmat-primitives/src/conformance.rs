@@ -334,6 +334,19 @@ pub fn reference<T: Scalar>(
 		// suite's time; the operands are the suite's own, in `[-1, 1]`, so nothing overflows
 		mag += ((a.0 * a.0 + a.1 * a.1) * (b.0 * b.0 + b.1 * b.1)).sqrt();
 	}
+	close(dst0, accum, alpha, k, acc, mag)
+}
+
+/// The reference value and its bound from the sum `acc` of the `k` products and the sum `mag` of
+/// their moduli.
+fn close<T: Scalar>(
+	dst0: T,
+	accum: Accum,
+	alpha: T,
+	k: usize,
+	acc: C,
+	mag: f64,
+) -> (C, f64) {
 	let mut out = mul(alpha.to_parts(), acc);
 	let mut bound = (k as f64 + 2.0) * T::EPS * abs(alpha.to_parts()) * mag;
 	if accum == Accum::Add {
@@ -349,6 +362,77 @@ pub fn reference<T: Scalar>(
 		bound *= 2.0;
 	}
 	(out, bound)
+}
+
+/// A column-major matrix as separate `f64` parts, conjugated as asked, with the squared modulus
+/// of every element: what [`reference_columns`] reads.
+struct Parts {
+	re: Vec<f64>,
+	im: Vec<f64>,
+	sq: Vec<f64>,
+}
+
+impl Parts {
+	fn new<T: Scalar>(vals: impl Iterator<Item = T>, conj: Conj) -> Self {
+		let len = vals.size_hint().0;
+		let mut p = Self {
+			re: Vec::with_capacity(len),
+			im: Vec::with_capacity(len),
+			sq: Vec::with_capacity(len),
+		};
+		for v in vals {
+			let (re, im) = conj_if(v.to_parts(), conj);
+			p.re.push(re);
+			p.im.push(im);
+			p.sq.push(re * re + im * im);
+		}
+		p
+	}
+}
+
+/// [`reference`] of every element of an `m x n` product, column-major, bit for bit: the same
+/// sums in the same order of `p`, taken a column of the result at a time, so that they vectorize
+/// and read `lhs` along its columns. `dst0`, `lhs` (`m x k`) and `rhs` (`k x n`) are column-major.
+#[allow(clippy::too_many_arguments)]
+fn reference_columns<T: Scalar>(
+	(m, n, k): (usize, usize, usize),
+	dst0: impl Fn(usize, usize) -> T,
+	accum: Accum,
+	lhs: impl Fn(usize, usize) -> T,
+	conj_lhs: Conj,
+	rhs: impl Fn(usize, usize) -> T,
+	conj_rhs: Conj,
+	alpha: T,
+) -> Vec<(C, f64)> {
+	let a = Parts::new((0..m * k).map(|ip| lhs(ip % m, ip / m)), conj_lhs);
+	let mut out = Vec::with_capacity(m * n);
+	let (mut re, mut im, mut mag) = (
+		alloc::vec![0.0; m],
+		alloc::vec![0.0; m],
+		alloc::vec![0.0; m],
+	);
+	for j in 0..n {
+		re.fill(0.0);
+		im.fill(0.0);
+		mag.fill(0.0);
+		for p in 0..k {
+			let (br, bi) = conj_if(rhs(p, j).to_parts(), conj_rhs);
+			let b_sq = br * br + bi * bi;
+			let col = p * m..(p + 1) * m;
+			let (ar, ai, a_sq) =
+				(&a.re[col.clone()], &a.im[col.clone()], &a.sq[col]);
+			let (re, im, mag) = (&mut re[..m], &mut im[..m], &mut mag[..m]);
+			for i in 0..m {
+				re[i] += ar[i] * br - ai[i] * bi;
+				im[i] += ar[i] * bi + ai[i] * br;
+				mag[i] += (a_sq[i] * b_sq).sqrt();
+			}
+		}
+		out.extend((0..m).map(|i| {
+			close(dst0(i, j), accum, alpha, k, (re[i], im[i]), mag[i])
+		}));
+	}
+	out
 }
 
 /// How a product reaches the backend.
@@ -442,18 +526,19 @@ fn check<T: Scalar, B: Backend<T>>(
 		"{entry:?} {} {m}x{n}x{k} {ld:?} {ll:?} {lr:?} {accum:?} {conj_lhs:?} {conj_rhs:?}",
 		core::any::type_name::<T>()
 	);
+	let want = reference_columns(
+		(m, n, k),
+		|i, j| dst_vals[i + m * j],
+		accum,
+		|i, p| lhs_vals[i + m * p],
+		conj_lhs,
+		|p, j| rhs_vals[p + k * j],
+		conj_rhs,
+		alpha,
+	);
 	for j in 0..n {
 		for i in 0..m {
-			let (want, bound) = reference(
-				dst_vals[i + m * j],
-				accum,
-				|p| lhs_vals[i + m * p],
-				conj_lhs,
-				|p| rhs_vals[p + k * j],
-				conj_rhs,
-				alpha,
-				k,
-			);
+			let (want, bound) = want[i + m * j];
 			let got = dst.get(i, j).to_parts();
 			let err = abs((got.0 - want.0, got.1 - want.1));
 			assert!(
@@ -752,21 +837,16 @@ pub fn gemm_is_within_the_bound_across_widths<T: Scalar, B: Backend<T>>(
 	for (m, n, k) in team_shapes::<T>() {
 		let a = Mat::<T>::from_fn(m, k, |_, _| rng.scalar());
 		let b = Mat::<T>::from_fn(k, n, |_, _| rng.scalar());
-		let want: Vec<(C, f64)> = (0..n)
-			.flat_map(|j| (0..m).map(move |i| (i, j)))
-			.map(|(i, j)| {
-				reference(
-					T::from_parts(0.0, 0.0),
-					Accum::Replace,
-					|p| a[(i, p)],
-					Conj::No,
-					|p| b[(p, j)],
-					Conj::No,
-					alpha,
-					k,
-				)
-			})
-			.collect();
+		let want = reference_columns(
+			(m, n, k),
+			|_, _| T::from_parts(0.0, 0.0),
+			Accum::Replace,
+			|i, p| a[(i, p)],
+			Conj::No,
+			|p, j| b[(p, j)],
+			Conj::No,
+			alpha,
+		);
 		let seq = team_product(backend, &a, &b, 1, false);
 		for width in 1..=8 {
 			for stacked in [false, true] {
