@@ -39,12 +39,15 @@ jobs:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@v2
         with:
-          # The action tag moves; the tool it installs is the pinned part.
-          tool: cargo-llvm-cov@0.9.1
+          # The action tag moves; the tools it installs are the pinned part.
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.154
       - uses: Swatinem/rust-cache@v2
-      # `--test-threads=1`: with the default threads the tests of one binary contend on the shared
-      # coverage counters, and the run takes about 21 minutes instead of about 3 (#37). The table
-      # goes to the log and to the job summary, with the commit it measured.
+      # nextest runs each test in a process of its own, so tests run side by side without
+      # contending on the coverage counters, which the threads of one process share (#37). The
+      # members of a team still do: under `cfg(coverage)`, which `cargo llvm-cov` sets, the team
+      # checks take fewer widths (`colmat_base::test_support::team_widths`); the `test` job of
+      # `ci.yml` checks every width. The table goes to the log and to the job summary, with the
+      # commit it measured.
       # `PROPTEST_RNG_SEED` (the seed of `mutants.yml`) makes the property tests draw the same
       # inputs on every run, so the number does not move with them (#37). The `test` job of
       # `ci.yml` and the nightly 65 536-case run still draw new inputs.
@@ -57,8 +60,7 @@ jobs:
           PROPTEST_RNG_SEED: "20261120"
         run: |
           set -o pipefail
-          cargo llvm-cov --workspace --all-targets --locked --profile ci --no-report \
-            -- --test-threads=1
+          cargo llvm-cov nextest --workspace --all-targets --locked --cargo-profile ci --no-report
           cargo llvm-cov report --profile ci --lcov --output-path lcov.info
           {
             echo "Commit: \`${GITHUB_SHA}\`"

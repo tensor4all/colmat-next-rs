@@ -1,7 +1,7 @@
 # Coverage
 
 `.github/workflows/coverage.yml` measures the line coverage of the whole workspace with
-`cargo llvm-cov` on `ubuntu-latest`, weekly (Sunday 20:00 UTC) and on demand
+`cargo llvm-cov nextest` on `ubuntu-latest`, weekly (Sunday 20:00 UTC) and on demand
 (`gh workflow run coverage.yml`), and on a pull request that changes the workflow. It reports the
 number in the job summary and fails below a floor of 58.9 % of lines. It does not gate merges: it
 is not part of `ci-gate` (#37).
@@ -94,12 +94,14 @@ files `LF:` is a few lines more than the file's `DA:` records, for a reason not 
 ```sh
 rustup component add llvm-tools-preview --toolchain 1.96.0   # required by cargo-llvm-cov
 cargo install cargo-llvm-cov --version 0.9.1 --locked
-PROPTEST_RNG_SEED=20261120 cargo llvm-cov --workspace --all-targets --locked --profile ci \
-  --summary-only -- --test-threads=1
+cargo install cargo-nextest --version 0.9.154 --locked
+PROPTEST_RNG_SEED=20261120 cargo llvm-cov nextest --workspace --all-targets --locked \
+  --cargo-profile ci --summary-only
 ```
 
 Unset a `RUSTUP_TOOLCHAIN` exported in your shell first, so that `rust-toolchain.toml` selects
-1.96.0. The run takes about 3 minutes on an M1 Pro once the instrumented build is cached.
+1.96.0. The tests take about 15 minutes with `--test-threads 4` on an 8-core aarch64 macOS machine
+once the instrumented build is cached.
 
 - Drop `--summary-only` for the per-file table, add `--show-missing-lines` for the uncovered lines,
   or use `--html` and open `target/llvm-cov/html/index.html`.
@@ -109,10 +111,18 @@ Unset a `RUSTUP_TOOLCHAIN` exported in your shell first, so that `rust-toolchain
   `ubuntu-latest`; an aarch64 machine compiles other paths and gives another number.
 - Only one instrumented run can use `target/llvm-cov-target` at a time.
 
-**Why `--test-threads=1`.** With the default threads, the tests of one binary run on threads of one
-process and contend on the shared coverage counters. On `main` `63b75da`, the four
-`matmul_matches_the_reference_*` tests then took about 1240 s together, against 14.7 s for one
-alone, and the whole run took 21 minutes; with one thread it took 182 s, with the same counts.
+**Why nextest.** The coverage counters are shared by the threads of a process, and threads that
+run the same code at once contend on them. With `cargo llvm-cov`'s default runner the tests of one
+binary are such threads, so the job ran them one at a time (`--test-threads=1`), and by December
+2026 it no longer fitted in 60 minutes (#37). `cargo nextest` runs each test in its own process, so
+the tests run side by side without that contention, and the lines hit are the same.
+
+**Why fewer widths.** The members of one team still share the counters, whatever the runner. Under
+`cfg(coverage)`, which `cargo llvm-cov` sets, the checks that run on teams take the widths 1, 2, 3
+and 8 instead of 1 to 8. `colmat_base::test_support::team_widths` is the one place that does this,
+and a unit test holds it to every width in other builds, so the `test` job of `ci.yml` still checks
+them all. Locally, no line of the library was lost by it. A line that only a dropped width reaches
+needs that width back, or a small test of its own.
 
 ## What is not measured
 
