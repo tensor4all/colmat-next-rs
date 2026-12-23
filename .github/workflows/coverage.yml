@@ -1,8 +1,8 @@
 name: Coverage
 
 # Line coverage (#37), not a merge gate: not part of `ci-gate`. The job fails below the floor,
-# 76.3 % of lines (`--fail-under-lines`), which is set 28 lines below the `ubuntu-latest` baseline
-# of 18121 lines on an AVX-512F runner, a margin for a runner without AVX-512F (#37).
+# 76.38 % of lines (`--fail-under-lines`), which is set below the `ubuntu-latest` baseline of
+# 18121 or 18122 lines, so a runner of either instruction set passes with a margin (#37).
 # Doctests are not measured. `docs/coverage.md` has the command, the baseline and the floor.
 
 on:
@@ -66,7 +66,7 @@ jobs:
             echo "Commit: \`${GITHUB_SHA}\`"
             echo
             echo '```'
-            cargo llvm-cov report --profile ci --summary-only --fail-under-lines 76.3
+            cargo llvm-cov report --profile ci --summary-only --fail-under-lines 76.38
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # The number still moved by a few lines between runs of one commit with the seed (#37).

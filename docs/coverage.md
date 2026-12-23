@@ -3,24 +3,23 @@
 `.github/workflows/coverage.yml` measures the line coverage of the whole workspace with
 `cargo llvm-cov nextest` on `ubuntu-latest`, weekly (Sunday 20:00 UTC) and on demand
 (`gh workflow run coverage.yml`), and on a pull request that changes the workflow. It reports the
-number in the job summary and fails below a floor of 76.3 % of lines. It does not gate merges: it
+number in the job summary and fails below a floor of 76.38 % of lines. It does not gate merges: it
 is not part of `ci-gate` (#37).
 
 ## The plan (#37)
 
 1. **Done: report only.** The job established a first baseline on the CI host, which compiles
    other paths than an aarch64 machine does (below).
-2. **Now: a floor in this job.** `--fail-under-lines 76.3`, set again when the job moved to nextest
-   (#37): 18093 of 23712 lines is the lowest count that passes. It sits 28 lines below the baseline
-   (18121, an AVX-512F runner). The margin is wider than the 8 lines of the first floor (58.9 %,
-   November 2026) because the count of an AVX2 runner is not known yet. When both runner classes
-   have been seen, the floor can go up to just below the lower one. A run below the floor is a real
-   signal: its `lcov.info` is compared with a passing run's and the diff goes to #37, rather than
-   the floor going down. Raising the floor is free; lowering it needs a maintainer's decision
-   stated in the pull request, and changing the toolchain or the `cargo-llvm-cov` pin means
-   re-measuring it in the same pull request.
+2. **Now: a floor in this job.** `--fail-under-lines 76.38`, set again when the job moved to
+   nextest (#37): 18112 of 23712 lines is the lowest count that passes. It sits 9 lines below the
+   lower baseline (18121, an AVX-512F runner), so a line that a runner happens to miss does not
+   fail the job for a reason unrelated to the change. A run below the floor is a real signal: its
+   `lcov.info` is compared with a passing run's and the diff goes to #37, rather than the floor
+   going down. Raising the floor is free; lowering it needs a maintainer's decision stated in the
+   pull request, and changing the toolchain or the `cargo-llvm-cov` pin means re-measuring it in
+   the same pull request. The first floor was 58.9 % (November 2026).
 3. **Not decided: a merge gate.** Moving the job under `ci-gate` in `ci.yml` would run it on every
-   pull request (about 40 minutes on `ubuntu-latest`, against a 15-minute budget for the whole
+   pull request (14 and 40 minutes in two runs on `ubuntu-latest`, against a 15-minute budget for the whole
    pipeline). That is a separate decision (#37).
 
 ## The baseline
@@ -28,13 +27,16 @@ is not part of `ci-gate` (#37).
 | Commit | Host | Lines | Regions | Functions |
 |---|---|---:|---:|---:|
 | `4ca1f40` (`deba41d` with #111) | `ubuntu-latest`, x86-64, AVX-512F ([run](https://github.com/tensor4all/colmat-next-rs/actions/runs/51255905627)) | 76.42 % (18121 of 23712) | 79.80 % | 67.55 % |
+| the same Rust code | `ubuntu-latest`, x86-64, AVX2 ([run](https://github.com/tensor4all/colmat-next-rs/actions/runs/51262651309)) | 76.43 % (18122 of 23712) | 79.81 % | 67.55 % |
 | `34a7288` (`4cc55ae` with #38) | `ubuntu-latest`, x86-64 ([run](https://github.com/tensor4all/colmat-next-rs/actions/runs/45756603179)) | 58.96 % (8484 of 14389) | 60.22 % | 52.06 % |
 | `4cc55ae` | Apple M1 Pro, aarch64 (local, not the CI host) | 59.19 % (8445 of 14268) | 60.50 % | 52.09 % |
 
 The `ubuntu-latest` rows are added from the job's summaries. On a pull request the commit is the
 merge commit GitHub tests, not the branch head. The aarch64 row is for orientation only: the floor
-comes from `ubuntu-latest`. There the tests of the first row took 37 minutes through nextest, and
-the whole job 40. The rest of this section is about the runs of November 2026, before nextest.
+comes from `ubuntu-latest`. Through nextest the whole job took 40 minutes on the runner of the
+first row and 14 on that of the second. The two runs differ only in the branches of the CPU feature
+checks (`host.rs`, `cost.rs`, `native.rs`: 21 lines), as before. The rest of this section is about
+the runs of November 2026, before nextest.
 
 **A fixed seed.** The job sets `PROPTEST_RNG_SEED=20261120`, the seed of `mutants.yml`, and keeps
 `PROPTEST_CASES` at its default (#37). Without it the number moved by up to 5 lines between runs of
@@ -108,7 +110,7 @@ once the instrumented build is cached.
   or use `--html` and open `target/llvm-cov/html/index.html`.
 - The job runs the tests once with `--no-report`, then writes both reports from that run:
   `cargo llvm-cov report --profile ci --lcov --output-path lcov.info` and
-  `cargo llvm-cov report --profile ci --summary-only --fail-under-lines 76.3`. The floor is for
+  `cargo llvm-cov report --profile ci --summary-only --fail-under-lines 76.38`. The floor is for
   `ubuntu-latest`; an aarch64 machine compiles other paths and gives another number.
 - Only one instrumented run can use `target/llvm-cov-target` at a time.
 
