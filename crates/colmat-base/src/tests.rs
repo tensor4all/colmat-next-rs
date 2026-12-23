@@ -392,6 +392,17 @@ proptest! {
 	}
 }
 
+/// Only the coverage build drops widths from the team checks (#37).
+#[test]
+fn the_team_checks_take_every_width_outside_coverage() {
+	let widths = crate::test_support::team_widths().collect::<Vec<_>>();
+	if cfg!(coverage) {
+		assert_eq!(widths, [1, 2, 3, 8]);
+	} else {
+		assert_eq!(widths, [1, 2, 3, 4, 5, 6, 7, 8]);
+	}
+}
+
 /// Matrices with the same row count and different column counts are unequal
 /// (colmat-rs panicked here).
 #[test]

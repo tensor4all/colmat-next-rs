@@ -189,6 +189,7 @@ pub fn swap_rows_matches_the_reference<T: Scalar, B: Backend<T>>(backend: &B) {
 pub fn swap_rows_matches_the_reference_on_teams<T: Scalar, B: Backend<T>>(
 	backend: &B,
 ) {
+	use colmat_base::test_support::team_widths;
 	use colmat_base::utils::team::with_team;
 	let name = core::any::type_name::<T>();
 	let mut rng = Rng(73);
@@ -197,7 +198,7 @@ pub fn swap_rows_matches_the_reference_on_teams<T: Scalar, B: Backend<T>>(
 		let ls = layouts(m, n);
 		// column-major, row-major, and a doubled inner stride of each
 		for layout in [ls[0], ls[1], ls[8], ls[9]] {
-			for width in 2..=8 {
+			for width in team_widths().filter(|&w| w > 1) {
 				let a = with_team(width, |par| {
 					apply(backend, Entry::Run, (m, n), layout, &trans, par)
 				});

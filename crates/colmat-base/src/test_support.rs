@@ -24,6 +24,15 @@ pub fn layouts(m: usize, n: usize) -> Vec<(isize, isize)> {
 	out
 }
 
+/// The widths of the checks that run on teams: 1 (`Par::Seq`) to 8.
+///
+/// Under `cfg(coverage)`, which only `cargo llvm-cov` sets, 1, 2, 3 and 8: the members of a team
+/// contend on the shared coverage counters, and that job asks only whether a line runs (#37).
+/// This is the one place that drops widths; every other build checks all of them.
+pub fn team_widths() -> impl Iterator<Item = usize> {
+	(1..=8).filter(|w| !cfg!(coverage) || matches!(w, 1 | 2 | 3 | 8))
+}
+
 /// An `m x n` view over an owned buffer, with strides `(rs, cs)`.
 pub struct Strided<T> {
 	buf: Vec<T>,

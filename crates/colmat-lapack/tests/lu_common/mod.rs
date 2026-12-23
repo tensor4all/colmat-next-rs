@@ -3,6 +3,7 @@
 //! on).
 #![allow(dead_code)]
 
+use colmat_base::test_support::team_widths;
 use colmat_base::{Mat, Par, ParShape};
 use colmat_lapack::lu::{
 	LuInfo, LuParams, LuPlan, leaf_width, lu_in_place, lu_in_place_scratch,
@@ -288,7 +289,7 @@ pub fn factors_on_teams<T: Scalar, B: Backend<T>>(backend: &B) {
 	let mut rng = Rng(0x1a02);
 	for (m, n) in [(200usize, 200usize), (513, 513), (600, 300)] {
 		let values = random::<T>(&mut rng, m, n);
-		for width in 2..=8 {
+		for width in team_widths().filter(|&w| w > 1) {
 			let ran: &'static AtomicUsize =
 				Box::leak(Box::new(AtomicUsize::new(0)));
 			let params = LuParams {

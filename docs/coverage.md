@@ -1,39 +1,42 @@
 # Coverage
 
 `.github/workflows/coverage.yml` measures the line coverage of the whole workspace with
-`cargo llvm-cov` on `ubuntu-latest`, weekly (Sunday 20:00 UTC) and on demand
+`cargo llvm-cov nextest` on `ubuntu-latest`, weekly (Sunday 20:00 UTC) and on demand
 (`gh workflow run coverage.yml`), and on a pull request that changes the workflow. It reports the
-number in the job summary and fails below a floor of 58.9 % of lines. It does not gate merges: it
+number in the job summary and fails below a floor of 76.38 % of lines. It does not gate merges: it
 is not part of `ci-gate` (#37).
 
 ## The plan (#37)
 
-1. **Done: report only.** The job established the baseline on the CI host, which compiles other
-   paths than an aarch64 machine does (below): 8484 or 8488 lines, by the runner's instruction set.
-2. **Now: a floor in this job.** `--fail-under-lines 58.9`, set by the maintainer in #37 after
-   three separate runs with the seed: 8476 of 14389 lines is the lowest count that passes (8475 is
-   58.899 %). It sits 8 lines below the lower baseline (8484, an AVX-512F runner), so a line that a
-   runner happens to miss does not fail the job for a reason unrelated to the change. If a month of runs never goes below 8484, the floor
-   rises to 58.95 % (8483 lines) in a separate change. A run below 8483 is a real signal: its
+1. **Done: report only.** The job established a first baseline on the CI host, which compiles
+   other paths than an aarch64 machine does (below).
+2. **Now: a floor in this job.** `--fail-under-lines 76.38`, set again when the job moved to
+   nextest (#37): 18112 of 23712 lines is the lowest count that passes. It sits 9 lines below the
+   lower baseline (18121, an AVX-512F runner), so a line that a runner happens to miss does not
+   fail the job for a reason unrelated to the change. A run below the floor is a real signal: its
    `lcov.info` is compared with a passing run's and the diff goes to #37, rather than the floor
    going down. Raising the floor is free; lowering it needs a maintainer's decision stated in the
    pull request, and changing the toolchain or the `cargo-llvm-cov` pin means re-measuring it in
-   the same pull request.
+   the same pull request. The first floor was 58.9 % (November 2026).
 3. **Not decided: a merge gate.** Moving the job under `ci-gate` in `ci.yml` would run it on every
-   pull request (6-8 minutes on `ubuntu-latest`, against a 15-minute budget for the whole
+   pull request (14 and 40 minutes in two runs on `ubuntu-latest`, against a 15-minute budget for the whole
    pipeline). That is a separate decision (#37).
 
 ## The baseline
 
 | Commit | Host | Lines | Regions | Functions |
 |---|---|---:|---:|---:|
+| `4ca1f40` (`deba41d` with #111) | `ubuntu-latest`, x86-64, AVX-512F ([run](https://github.com/tensor4all/colmat-next-rs/actions/runs/51255905627)) | 76.42 % (18121 of 23712) | 79.80 % | 67.55 % |
+| the same Rust code | `ubuntu-latest`, x86-64, AVX2 ([run](https://github.com/tensor4all/colmat-next-rs/actions/runs/51262651309)) | 76.43 % (18122 of 23712) | 79.81 % | 67.55 % |
 | `34a7288` (`4cc55ae` with #38) | `ubuntu-latest`, x86-64 ([run](https://github.com/tensor4all/colmat-next-rs/actions/runs/45756603179)) | 58.96 % (8484 of 14389) | 60.22 % | 52.06 % |
 | `4cc55ae` | Apple M1 Pro, aarch64 (local, not the CI host) | 59.19 % (8445 of 14268) | 60.50 % | 52.09 % |
 
 The `ubuntu-latest` rows are added from the job's summaries. On a pull request the commit is the
 merge commit GitHub tests, not the branch head. The aarch64 row is for orientation only: the floor
-will come from `ubuntu-latest`. On `ubuntu-latest` the tests take about 7 minutes on one thread
-(the whole job about 8).
+comes from `ubuntu-latest`. Through nextest the whole job took 40 minutes on the runner of the
+first row and 14 on that of the second. The two runs differ only in the branches of the CPU feature
+checks (`host.rs`, `cost.rs`, `native.rs`: 21 lines), as before. The rest of this section is about
+the runs of November 2026, before nextest.
 
 **A fixed seed.** The job sets `PROPTEST_RNG_SEED=20261120`, the seed of `mutants.yml`, and keeps
 `PROPTEST_CASES` at its default (#37). Without it the number moved by up to 5 lines between runs of
@@ -94,25 +97,35 @@ files `LF:` is a few lines more than the file's `DA:` records, for a reason not 
 ```sh
 rustup component add llvm-tools-preview --toolchain 1.96.0   # required by cargo-llvm-cov
 cargo install cargo-llvm-cov --version 0.9.1 --locked
-PROPTEST_RNG_SEED=20261120 cargo llvm-cov --workspace --all-targets --locked --profile ci \
-  --summary-only -- --test-threads=1
+cargo install cargo-nextest --version 0.9.154 --locked
+PROPTEST_RNG_SEED=20261120 cargo llvm-cov nextest --workspace --all-targets --locked \
+  --cargo-profile ci --summary-only
 ```
 
 Unset a `RUSTUP_TOOLCHAIN` exported in your shell first, so that `rust-toolchain.toml` selects
-1.96.0. The run takes about 3 minutes on an M1 Pro once the instrumented build is cached.
+1.96.0. The tests take about 15 minutes with `--test-threads 4` on an 8-core aarch64 macOS machine
+once the instrumented build is cached.
 
 - Drop `--summary-only` for the per-file table, add `--show-missing-lines` for the uncovered lines,
   or use `--html` and open `target/llvm-cov/html/index.html`.
 - The job runs the tests once with `--no-report`, then writes both reports from that run:
   `cargo llvm-cov report --profile ci --lcov --output-path lcov.info` and
-  `cargo llvm-cov report --profile ci --summary-only --fail-under-lines 58.9`. The floor is for
+  `cargo llvm-cov report --profile ci --summary-only --fail-under-lines 76.38`. The floor is for
   `ubuntu-latest`; an aarch64 machine compiles other paths and gives another number.
 - Only one instrumented run can use `target/llvm-cov-target` at a time.
 
-**Why `--test-threads=1`.** With the default threads, the tests of one binary run on threads of one
-process and contend on the shared coverage counters. On `main` `63b75da`, the four
-`matmul_matches_the_reference_*` tests then took about 1240 s together, against 14.7 s for one
-alone, and the whole run took 21 minutes; with one thread it took 182 s, with the same counts.
+**Why nextest.** The coverage counters are shared by the threads of a process, and threads that
+run the same code at once contend on them. With `cargo llvm-cov`'s default runner the tests of one
+binary are such threads, so the job ran them one at a time (`--test-threads=1`), and by December
+2026 it no longer fitted in 60 minutes (#37). `cargo nextest` runs each test in its own process, so
+the tests run side by side without that contention, and the lines hit are the same.
+
+**Why fewer widths.** The members of one team still share the counters, whatever the runner. Under
+`cfg(coverage)`, which `cargo llvm-cov` sets, the checks that run on teams take the widths 1, 2, 3
+and 8 instead of 1 to 8. `colmat_base::test_support::team_widths` is the one place that does this,
+and a unit test holds it to every width in other builds, so the `test` job of `ci.yml` still checks
+them all. Locally, no line of the library was lost by it. A line that only a dropped width reaches
+needs that width back, or a small test of its own.
 
 ## What is not measured
 
