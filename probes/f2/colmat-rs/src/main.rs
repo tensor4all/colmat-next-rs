@@ -28,7 +28,7 @@ use core::hint::black_box;
 use std::time::{Duration, Instant};
 
 const ORDERS: [usize; 6] = [1, 2, 4, 8, 16, 32];
-const DRIVER_ORDERS: [usize; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 256];
+const DRIVER_ORDERS: [usize; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 192, 256];
 const REPS: usize = 21;
 const TARGET: Duration = Duration::from_millis(2);
 

@@ -9,17 +9,21 @@ predicted from it (#100 item 4). F1, the counts, is the CI test
 - `crates/colmat-core/examples/f2_per_call.rs`: this repository's primitives (`gemm`, `gemmt`,
   `trsm`, `swap_rows`, `lu_leaf`, `potrf_leaf`) on `NativeBackend` at the orders 1 to 32, each
   part timed (`plan`, `scratch`, `check`, `run`, `nested`, `entry`; `glue` derived); the LLT and
-  LU drivers at 1 to 256, entry only; with `F2_COUNTS=1` and `--features probe-counters`, the
+  LU drivers at 1 to 256: the entry and `*_in_place_with_plan` on a plan built once, their
+  repetitions interleaved, and one plan build (#83 step 3 (c)); with `F2_COUNTS=1` and `--features probe-counters`, the
   drivers' counts instead. Its module documentation defines each part.
 - `colmat-rs/`: colmat-rs's matching entries at the same orders, with the same operands and
   timing, at the revision of `parity/` (`55bf149f`), in its own workspace with its own
   `Cargo.lock`.
 - `run.sh [out.jsonl]`: counts once, then times both in ABBA order (this repository, colmat-rs,
-  colmat-rs, this repository), writes every record to `out.jsonl` and prints the two tables below.
+  colmat-rs, this repository), writes every record to `out.jsonl` and prints the three tables below.
 - `table.sh out.jsonl`: per primitive, type and order, the parts, the entry, colmat-rs's entry
   and the ratio; `spread%` is the difference between the two passes of an entry.
 - `predict.sh out.jsonl`: per driver, type and order, `fixed = Σ calls × per-call cost` (the
   counts times the parts at order 1), the driver's time, its gap to colmat-rs, and the two ratios.
+- `paired.sh out.jsonl`: per driver, type and order, the entry, `with_plan` and colmat-rs's entry,
+  the two ratios, and `saved`, the median of the paired differences `entry - with_plan`, with its
+  spread between the passes.
 
 ```bash
 probes/f2/run.sh f2.jsonl

@@ -22,9 +22,12 @@
 //! The operands are identities, so that no repetition meets subnormals: the solve and the leaf
 //! leave them as they were, and the swaps permute their rows.
 //!
-//! The Cholesky and LU drivers (`llt`, `lu`) at the orders `DRIVER_ORDERS`, entry only, are
-//! printed too: colmat-rs has no public LU leaf, so its `lu_in_place` is what `lu` is compared
-//! with, and the drivers' times are what `probes/f2/predict.sh` sets the prediction against.
+//! The Cholesky and LU drivers (`llt`, `lu`) at the orders `DRIVER_ORDERS` are printed too, as
+//! `entry`, `plan` (`LltPlan::new`, `LuPlan::new`), `with_plan` (`*_in_place_with_plan` on a plan
+//! built once, #83 step 3 (c)) and `saved` (`entry` less `with_plan`, the median of the paired
+//! differences of interleaved repetitions): colmat-rs has no public LU leaf, so its
+//! `lu_in_place` is what `lu` is compared with, and the drivers' times are what
+//! `probes/f2/predict.sh` sets the prediction against; `probes/f2/paired.sh` tables the pairs.
 //! With `F2_COUNTS=1` and `--features probe-counters`, the example prints the drivers' counts
 //! instead (`"part":"counts"`) and times nothing: the counters stay out of the timed build.
 //!
@@ -36,6 +39,8 @@
 
 use colmat_base::workspace::ScratchReq;
 use colmat_core::{Accum, Conj, Mat, NativeBackend, Par, ParShape, c64};
+use colmat_lapack::cholesky::{LltPlan, llt_in_place, llt_in_place_with_plan};
+use colmat_lapack::lu::{LuPlan, lu_in_place, lu_in_place_with_plan};
 use colmat_primitives::backend::{
 	Backend, GemmCall, GemmtCall, LuLeafCall, PotrfLeafCall, SwapRowsCall,
 	TrsmCall,
@@ -77,9 +82,8 @@ impl Sample {
 	}
 }
 
-/// Times `f`: the calls of one repetition are found once, from a warm-up.
-fn time(mut f: impl FnMut()) -> Sample {
-	// warm up and size the loop
+/// The calls of one repetition of `f`, from a warm-up.
+fn calls_per_rep(f: &mut impl FnMut()) -> u64 {
 	let mut iters = 1u64;
 	loop {
 		let start = Instant::now();
@@ -89,29 +93,62 @@ fn time(mut f: impl FnMut()) -> Sample {
 		let took = start.elapsed();
 		if took >= TARGET / 4 {
 			let per = took.as_secs_f64() / iters as f64;
-			iters = ((TARGET.as_secs_f64() / per) as u64).max(1);
-			break;
+			return ((TARGET.as_secs_f64() / per) as u64).max(1);
 		}
 		// a call that does nothing (`swap_rows` at order 1) must not double forever
 		if iters >= 1 << 30 {
-			break;
+			return iters;
 		}
 		iters *= 2;
 	}
-	let mut per_call: Vec<f64> = (0..REPS)
-		.map(|_| {
-			let start = Instant::now();
-			for _ in 0..iters {
-				f();
-			}
-			start.elapsed().as_nanos() as f64 / iters as f64
-		})
-		.collect();
-	per_call.sort_by(f64::total_cmp);
-	Sample {
-		per_call,
-		calls: iters * REPS as u64,
+}
+
+/// The time per call of one repetition of `iters` calls of `f`, in nanoseconds.
+fn one_rep(f: &mut impl FnMut(), iters: u64) -> f64 {
+	let start = Instant::now();
+	for _ in 0..iters {
+		f();
 	}
+	start.elapsed().as_nanos() as f64 / iters as f64
+}
+
+fn sample(mut per_call: Vec<f64>, calls: u64) -> Sample {
+	per_call.sort_by(f64::total_cmp);
+	Sample { per_call, calls }
+}
+
+/// Times `f`: the calls of one repetition are found once, from a warm-up.
+fn time(mut f: impl FnMut()) -> Sample {
+	let iters = calls_per_rep(&mut f);
+	let per_call = (0..REPS).map(|_| one_rep(&mut f, iters)).collect();
+	sample(per_call, iters * REPS as u64)
+}
+
+/// Times `f` and `g` with their repetitions interleaved, the first of each pair alternating, and
+/// the paired difference `f - g` of each pair.
+fn time_pair(
+	mut f: impl FnMut(),
+	mut g: impl FnMut(),
+) -> (Sample, Sample, Sample) {
+	let iters = calls_per_rep(&mut f);
+	// the same number of calls for both, after a warm-up of `g`
+	let _ = calls_per_rep(&mut g);
+	let (mut fs, mut gs, mut ds) = (vec![], vec![], vec![]);
+	for i in 0..REPS {
+		let (tf, tg);
+		if i % 2 == 0 {
+			tf = one_rep(&mut f, iters);
+			tg = one_rep(&mut g, iters);
+		} else {
+			tg = one_rep(&mut g, iters);
+			tf = one_rep(&mut f, iters);
+		}
+		fs.push(tf);
+		gs.push(tg);
+		ds.push(tf - tg);
+	}
+	let calls = iters * REPS as u64;
+	(sample(fs, calls), sample(gs, calls), sample(ds, calls))
 }
 
 /// What does not change between the records of a run.
@@ -621,89 +658,122 @@ where
 
 /// The orders of the drivers: the tiny orders of the primitives, then those of the #83 table
 /// where the fixed cost still shows.
-const DRIVER_ORDERS: [usize; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 256];
+const DRIVER_ORDERS: [usize; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 192, 256];
 
 /// The Cholesky (`llt`) and LU (`lu`) drivers of `colmat-lapack` on an identity of order `s`
-/// (its own factor, with no transposition), entry only. With `counts_only`, one call is counted
+/// (its own factor, with no transposition). With `counts_only`, one call of the entry is counted
 /// and nothing is timed.
 fn drivers<T: ComplexField>(run: &Run, dtype: &str, s: usize, counts_only: bool)
 where
 	NativeBackend: Backend<T>,
 {
-	let mut a = identity::<T>(s);
-	let req = colmat_lapack::cholesky::llt_in_place_scratch::<T, NativeBackend>(
-		&NativeBackend,
+	let b = NativeBackend;
+	let shape = (s, s, s);
+	let parts = |driver: &str, plan: Sample, pair: (Sample, Sample, Sample)| {
+		let (entry, with_plan, saved) = pair;
+		for (part, t) in [
+			("plan", &plan),
+			("entry", &entry),
+			("with_plan", &with_plan),
+			("saved", &saved),
+		] {
+			run.print(driver, dtype, shape, part, Some(t), t.median(), None);
+		}
+	};
+
+	// both paths on the same matrix and stack, so that only the path differs
+	let a = core::cell::RefCell::new(identity::<T>(s));
+	let cs = a.borrow().col_stride();
+	// one stack sized for both drivers, from their own scratch bounds (#106)
+	let llt_req = colmat_lapack::cholesky::llt_in_place_scratch::<
+		T,
+		NativeBackend,
+	>(&b, s, cs, ParShape::Seq);
+	let lu_req = colmat_lapack::lu::lu_in_place_scratch::<T, NativeBackend>(
+		&b,
 		s,
-		a.col_stride(),
+		s,
+		cs,
 		ParShape::Seq,
 	);
-	let mut mem = MemBuffer::new(req.caller_backed(1));
-	let mut llt_once = || {
-		black_box(colmat_lapack::cholesky::llt_in_place(
-			&NativeBackend,
-			a.as_mut(),
+	let mem = core::cell::RefCell::new(MemBuffer::new(
+		llt_req.caller_backed(1).or(lu_req.caller_backed(1)),
+	));
+	let llt_once = || {
+		black_box(llt_in_place(
+			&b,
+			a.borrow_mut().as_mut(),
 			Default::default(),
 			Par::Seq,
-			MemStack::new(&mut mem),
+			MemStack::new(&mut mem.borrow_mut()),
 		))
 		.expect("the identity is positive definite");
 	};
 	if counts_only {
-		run.print(
-			"llt",
-			dtype,
-			(s, s, s),
-			"counts",
-			None,
-			0.0,
-			counts(llt_once),
-		);
+		run.print("llt", dtype, shape, "counts", None, 0.0, counts(llt_once));
 	} else {
-		let entry = time(&mut llt_once);
-		run.print(
-			"llt",
-			dtype,
-			(s, s, s),
-			"entry",
-			Some(&entry),
-			entry.median(),
-			None,
-		);
+		let new = || {
+			LltPlan::new::<T, _>(&b, black_box(s), black_box(cs), ParShape::Seq)
+		};
+		let plan = new();
+		let with_plan = || {
+			black_box(llt_in_place_with_plan(
+				&b,
+				black_box(&plan),
+				a.borrow_mut().as_mut(),
+				Default::default(),
+				Par::Seq,
+				MemStack::new(&mut mem.borrow_mut()),
+			))
+			.expect("the identity is positive definite");
+		};
+		let build = time(|| {
+			black_box(new());
+		});
+		parts("llt", build, time_pair(llt_once, with_plan));
 	}
-	let mut a = identity::<T>(s);
-	let req = colmat_lapack::lu::lu_in_place_scratch::<T, NativeBackend>(
-		&NativeBackend,
-		s,
-		s,
-		a.col_stride(),
-		ParShape::Seq,
-	);
-	let mut mem = MemBuffer::new(req.caller_backed(1));
-	let mut perm = vec![0usize; s];
-	let mut perm_inv = vec![0usize; s];
-	let mut lu_once = || {
-		black_box(colmat_lapack::lu::lu_in_place(
-			&NativeBackend,
-			a.as_mut(),
-			&mut perm,
-			&mut perm_inv,
+
+	let perms = core::cell::RefCell::new((vec![0usize; s], vec![0usize; s]));
+	let lu_once = || {
+		let (perm, perm_inv) = &mut *perms.borrow_mut();
+		black_box(lu_in_place(
+			&b,
+			a.borrow_mut().as_mut(),
+			perm,
+			perm_inv,
 			Par::Seq,
-			MemStack::new(&mut mem),
+			MemStack::new(&mut mem.borrow_mut()),
 		));
 	};
 	if counts_only {
-		run.print("lu", dtype, (s, s, s), "counts", None, 0.0, counts(lu_once));
+		run.print("lu", dtype, shape, "counts", None, 0.0, counts(lu_once));
 	} else {
-		let entry = time(&mut lu_once);
-		run.print(
-			"lu",
-			dtype,
-			(s, s, s),
-			"entry",
-			Some(&entry),
-			entry.median(),
-			None,
-		);
+		let new = || {
+			LuPlan::new::<T, _>(
+				&b,
+				black_box(s),
+				black_box(s),
+				black_box(cs),
+				ParShape::Seq,
+			)
+		};
+		let plan = new();
+		let with_plan = || {
+			let (perm, perm_inv) = &mut *perms.borrow_mut();
+			black_box(lu_in_place_with_plan(
+				&b,
+				black_box(&plan),
+				a.borrow_mut().as_mut(),
+				perm,
+				perm_inv,
+				Par::Seq,
+				MemStack::new(&mut mem.borrow_mut()),
+			));
+		};
+		let build = time(|| {
+			black_box(new());
+		});
+		parts("lu", build, time_pair(lu_once, with_plan));
 	}
 }
 
