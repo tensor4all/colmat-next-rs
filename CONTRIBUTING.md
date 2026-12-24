@@ -43,4 +43,5 @@ push/PR pipeline: they need nightly toolchains and exceed the CI budget. The pro
 (`PROPTEST_CASES`). Mutation testing (`cargo mutants -p colmat-traits --profile ci`) runs weekly and on demand
 (`mutants.yml`) and does not gate merges; a surviving mutant gets a test, or an exclusion with its reason.
 The crates above `colmat-traits` are mutated in the same workflow, sharded, against the tests of the whole workspace,
-and only reported for now (#12).
+and only reported (#12). One pass over them spans several weekly runs, each of which continues where the last one
+stopped; the job summary counts the mutants skipped, tested and left (#107).
