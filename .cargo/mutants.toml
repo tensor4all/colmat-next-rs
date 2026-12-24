@@ -35,8 +35,14 @@ exclude_re = [
 ]
 
 # Not product code: the conformance suite of `colmat-primitives` (feature `conformance`, #60 step
-# 3) is tests a backend runs; a mutant there weakens a check, not a result.
+# 3) is tests a backend runs; a mutant there weakens a check, not a result. The same holds for the
+# test helpers and the test modules of `colmat-base` that are files of their own (#107): they are
+# compiled for tests only.
 exclude_globs = [
   "crates/colmat-primitives/src/conformance.rs",
   "crates/colmat-primitives/src/conformance/**",
+  "crates/colmat-base/src/test_support.rs",
+  "crates/colmat-base/src/execution_tests.rs",
+  "crates/colmat-base/src/exhaustive_tests.rs",
+  "crates/colmat-base/src/soundness_tests.rs",
 ]

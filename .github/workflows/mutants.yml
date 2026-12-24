@@ -11,12 +11,13 @@ name: Mutants
 #   One run does not have the time for all of them, so a pass over them spans several weekly runs
 #   (#107): each run skips the mutants that earlier runs of the pass have tested, and saves the
 #   state of the pass as the artifact `mutants-pass` (`.github/scripts/mutants_pass.py`). The job
-#   summary counts the mutants skipped, tested and left. `workflow_dispatch` starts a new pass,
-#   unless told to continue.
+#   summary counts the mutants skipped, tested and left, and the timeouts apart from them.
+#   `workflow_dispatch` starts a new pass, unless told to continue.
 #   The test timeout is given (900 s) and not derived from a baseline: that baseline ran only the
 #   packages of the shard's mutants, while each mutant runs the whole workspace (#68, #107). The
 #   unmutated tests run once, before the shards: on a tree that fails them, every mutant would
-#   count as caught.
+#   count as caught. A timeout under this limit is a result; one under a shorter limit is tested
+#   again.
 # The lists of results are uploaded as artifacts.
 
 on:
@@ -42,6 +43,10 @@ permissions:
   contents: read
   # to download the artifacts of earlier runs
   actions: read
+
+env:
+  # `colmat-base` to `colmat-core`: seconds the tests of one mutant may take
+  TEST_TIMEOUT: "900"
 
 jobs:
   mutants:
@@ -120,7 +125,7 @@ jobs:
           cargo mutants --list --colors never -p colmat-base -p colmat-primitives -p colmat-kernels \
             -p colmat-lapack -p colmat-core > list.txt
           python3 .github/scripts/mutants_pass.py prepare --list list.txt --previous previous \
-            --state state --mutants-out mutants.out | tee -a "$GITHUB_STEP_SUMMARY"
+            --timeout "$TEST_TIMEOUT" --state state --mutants-out mutants.out | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: mutants-prepared
@@ -164,7 +169,7 @@ jobs:
           code=0
           python3 .github/scripts/mutants_pass.py run --minutes "$MINUTES" -- \
             cargo mutants -p colmat-base -p colmat-primitives -p colmat-kernels -p colmat-lapack -p colmat-core \
-              --test-workspace=true --profile ci --jobs 2 --baseline=skip --timeout 900 \
+              --test-workspace=true --profile ci --jobs 2 --baseline=skip --timeout "$TEST_TIMEOUT" \
               --iterate --shard ${{ matrix.shard }}/8 --sharding round-robin \
             || code=$?
           case $code in
@@ -202,7 +207,7 @@ jobs:
           set -euo pipefail
           mkdir -p shards
           python3 .github/scripts/mutants_pass.py finish --list prepared/list.txt \
-            --state prepared/state --shards shards --out pass | tee -a "$GITHUB_STEP_SUMMARY"
+            --state prepared/state --timeout "$TEST_TIMEOUT" --shards shards --out pass | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: mutants-pass
