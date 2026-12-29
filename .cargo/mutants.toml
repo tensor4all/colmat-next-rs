@@ -26,6 +26,16 @@ exclude_re = [
   # `max` below 2 leaves no width to try, and what does not pay at the cheapest width pays at
   # none), and `par_width_upto` ends there: 1 again (#107).
   "cost\\.rs:.*replace \\|\\| with && in par_width_(team|upto)$",
+  # Not compiled where this runs: functions and branches under `cfg(feature = "tuning")`. No build
+  # of the run enables that feature, so every such mutant survives after a run of all the tests
+  # (#107). CI tests the feature in a step of its own.
+  "native\\.rs:.*(replace forced_gemmt?_plan -> | in forced_gemmt?_plan$)",
+  "native/lu\\.rs:.*replace scalar_col_major_leaf -> ",
+  "primitives/src/lu\\.rs:.*(replace LuLeafPlan::(with_kernel|kernel) -> | in LuLeafPlan::with_kernel$)",
+  "potrf\\.rs:.*replace LeafPlan::(with_forced_kernel|kernel) -> ",
+  # by its column: the `==` at column 7 of `run_leaf` is compiled, and tested
+  "potrf\\.rs:\\d+:17: replace == with != in run_leaf$",
+  "generic\\.rs:.*replace == with != in <impl Backend<T> for GenericBackend>::trsm_plan$",
   # Not product code: the team gate and the dispatch counters of `utils/team.rs` exist for tests
   # only. They were `cfg(test)`, which cargo-mutants skips; since #60 step 1 they are also
   # compiled under `colmat-base`'s `test-support` feature for the tests of `colmat-core`.
@@ -45,4 +55,14 @@ exclude_globs = [
   "crates/colmat-base/src/execution_tests.rs",
   "crates/colmat-base/src/exhaustive_tests.rs",
   "crates/colmat-base/src/soundness_tests.rs",
+  # Not compiled where this runs (#107): the Kani harnesses (`cfg(kani)`), and the modules of the
+  # features `probe-counters`, `trace-plans` and `tuning`, which no build of the run enables. Without
+  # `probe-counters` the functions of `probe_hooks.rs` have no body. CI tests the features in steps
+  # of their own.
+  "crates/colmat-base/src/kani_proofs.rs",
+  "crates/colmat-base/src/probe.rs",
+  "crates/colmat-primitives/src/probe.rs",
+  "crates/colmat-primitives/src/probe_hooks.rs",
+  "crates/colmat-primitives/src/trace.rs",
+  "crates/colmat-primitives/src/tuning.rs",
 ]
