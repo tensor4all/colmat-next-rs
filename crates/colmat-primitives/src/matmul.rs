@@ -209,7 +209,8 @@ fn driver_scratch<T: ComplexField>(
 ///   one pack per L3 domain. The feature `probe-counters` counts such products
 ///   (`Counts::over_cap_splits`).
 /// - `t4a-private-gemm-x86` uses its own thread-local buffers on such a team for now, and asks
-///   nothing of `stack` or of the workspace.
+///   nothing of `stack` or of the workspace. They grow, and so allocate, with the first product
+///   and with a larger one later; a repeated call allocates nothing.
 ///
 /// **On x86-64 the request does not shrink with the shape.** `t4a-private-gemm-x86` asks for
 /// its L3-sized packing buffers whatever the shape, so on `NativeBackend` [`matmul_scratch`]

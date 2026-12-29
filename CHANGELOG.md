@@ -319,7 +319,8 @@ All notable changes are recorded here. The format follows
     the caller's stack, and its memory loses the placement. This is decided from sizes, for each
     product. The feature `probe-counters` counts the products on each route
     (`Counts::workspace_splits`, `over_cap_splits`).
-  - **Temporary: x86-64.** `t4a-private-gemm-x86` finds its own memory on a team with a workspace.
+  - **Temporary: x86-64.** `t4a-private-gemm-x86` finds its own memory on a team with a workspace:
+    thread-local buffers that grow, and so allocate, with the first product and a larger one later.
   - **Memory that stays.** The slots stay with the team after a call. An LU whose scratch bound
     is over the cap leaves the workspace filled up to it. `Team::clear_workspace` gives the memory
     back, and `Team::set_workspace_limit` sets the cap.
