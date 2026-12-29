@@ -15,7 +15,9 @@
 use crate::backend::{Estimate, GemmCall};
 use colmat_base::mat::{MatMut, MatRef};
 use colmat_base::utils::thread::Producer;
-use colmat_base::workspace::{CallerBacked, ScratchReq};
+use colmat_base::workspace::{
+	CallerBacked, ScratchReq, WorkspaceScratch, region_bytes,
+};
 use colmat_base::{Par, ParShape};
 use colmat_traits::ComplexField;
 use dyn_stack::{MemStack, StackReq};
@@ -228,7 +230,13 @@ pub fn split_product_scratch(
 	plan: &TilePlan,
 	tile_req: impl Fn(usize, usize) -> StackReq,
 ) -> ScratchReq {
-	ScratchReq::per_member(largest_tile_req(plan, tile_req))
+	let req = largest_tile_req(plan, tile_req);
+	let scratch = ScratchReq::per_member(req);
+	match plan.par.workspace() {
+		Some(ws) => scratch
+			.with_workspace(WorkspaceScratch::per_member(ws.slot_for(req))),
+		None => scratch,
+	}
 }
 
 /// Runs a product as `plan` says: on one thread, `seq(dst, lhs, rhs)`; on a team of
@@ -239,7 +247,11 @@ pub fn split_product_scratch(
 ///
 /// `stack` holds the caller-backed [`split_product_scratch`] at [`TilePlan::members`], the
 /// plan's estimate width: the participant that walks a block of tiles runs each in its own
-/// `per_member` slot.
+/// `per_member` slot. On a team with a workspace the slot is the participant's own of the
+/// workspace instead ([`ScratchReq::workspace`], #79 stage 2), made ready on the whole team
+/// before any tile runs. The caller's stack serves when the slot does not fit the cap of the
+/// workspace ([`TeamWorkspace::fits`](colmat_base::TeamWorkspace::fits)): decided from the sizes,
+/// before anything is reserved, and temporary. One tile alone takes the caller's too.
 ///
 /// [`tile_grid`]: colmat_base::utils::partition::tile_grid
 /// [`ROW_GRAIN`]: colmat_base::utils::partition::ROW_GRAIN
@@ -271,7 +283,37 @@ pub fn split_product<T: ComplexField>(
 		let (one, _) = slots.members.split_at_mut(slot);
 		return seq(dst, lhs, rhs, MemStack::new(one));
 	}
-	colmat_base::utils::thread::with_width(par, plan.width, |par| {
+	let workspace = region_bytes(req.per_member) != 0
+		&& plan
+			.par
+			.workspace()
+			.is_some_and(|ws| ws.fits(req.per_member));
+	if plan.par.has_workspace() && region_bytes(req.per_member) != 0 {
+		crate::probe_hooks::note_split_slots(workspace);
+	}
+	// one tile: on the participant's slot of the workspace, or on `stack`, its slot of the
+	// caller's
+	let tile = |dst: MatMut<'_, T, usize, usize>,
+	            lhs: MatRef<'_, T, usize, usize>,
+	            rhs: MatRef<'_, T, usize, usize>,
+	            par: Par<'_>,
+	            stack: &mut MemStack| {
+		#[cfg(feature = "threadteam")]
+		if workspace {
+			return colmat_base::workspace::with_member_slot(
+				par,
+				req.per_member,
+				|slot| seq(dst, lhs, rhs, slot),
+			);
+		}
+		let _ = (par, workspace);
+		seq(dst, lhs, rhs, stack)
+	};
+	colmat_base::utils::thread::with_width(par, plan.width, |mut par| {
+		// before any tile runs, so a refused reservation panics before `dst` is written
+		if workspace {
+			colmat_base::workspace::reserve_workspace(&mut par, &req);
+		}
 		if ncol == 1 {
 			for_each_with_scratch(
 				par,
@@ -279,7 +321,7 @@ pub fn split_product<T: ComplexField>(
 				dst.par_row_chunks_mut(rh).zip_eq(lhs.par_row_chunks(rh)),
 				slots.members,
 				|_| slot,
-				|(dst, lhs), _, stack| seq(dst, lhs, rhs, stack),
+				|(dst, lhs), par, stack| tile(dst, lhs, rhs, par, stack),
 			)
 		} else if nrow == 1 {
 			for_each_with_scratch(
@@ -288,7 +330,7 @@ pub fn split_product<T: ComplexField>(
 				dst.par_col_chunks_mut(cw).zip_eq(rhs.par_col_chunks(cw)),
 				slots.members,
 				|_| slot,
-				|(dst, rhs), _, stack| seq(dst, lhs, rhs, stack),
+				|(dst, rhs), par, stack| tile(dst, lhs, rhs, par, stack),
 			)
 		} else {
 			// a column of tiles on a sub-team of `w` gets `min(w, nrow)` slots, one per
@@ -309,7 +351,9 @@ pub fn split_product<T: ComplexField>(
 							.zip_eq(lhs.par_row_chunks(rh)),
 						part,
 						|_| slot,
-						|(dst, lhs), _, stack| seq(dst, lhs, rhs, stack),
+						|(dst, lhs), par, stack| {
+							tile(dst, lhs, rhs, par, stack)
+						},
 					)
 				},
 			)

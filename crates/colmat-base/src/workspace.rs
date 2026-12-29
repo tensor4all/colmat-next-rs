@@ -42,9 +42,14 @@ use colmat_traits::ComplexField;
 use core::marker::PhantomData;
 pub use dyn_stack::{MemBuffer, MemStack, StackReq};
 
+mod member;
 mod scratch;
+pub use member::reserve_workspace;
+#[cfg(feature = "threadteam")]
+pub use member::with_member_slot;
 pub use scratch::{
-	CallerBacked, REGION_ALIGN, ScratchReq, carve, region_bytes, take_region,
+	CallerBacked, REGION_ALIGN, ScratchReq, WorkspaceScratch, carve,
+	region_bytes, take_region,
 };
 
 /// The column stride an owned matrix with `nrows` rows gets: the row capacity is rounded up so

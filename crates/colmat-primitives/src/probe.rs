@@ -121,6 +121,11 @@ pub struct Counts {
 	pub plan_checks: u64,
 	/// The driver plan builds (`LltPlan`, `LuPlan`).
 	pub driver_plans: u64,
+	/// The products split over a team whose tiles took their slots from its workspace.
+	pub workspace_splits: u64,
+	/// Those on such a team whose slots do not fit the cap of the workspace: their tiles took
+	/// the caller's stack and lost the placement (#79, temporary).
+	pub over_cap_splits: u64,
 	/// The team dispatches (`colmat_base::probe::dispatches`).
 	pub dispatches: u64,
 }
@@ -136,6 +141,12 @@ impl Sub for Counts {
 			stack_checks: self.stack_checks.wrapping_sub(other.stack_checks),
 			plan_checks: self.plan_checks.wrapping_sub(other.plan_checks),
 			driver_plans: self.driver_plans.wrapping_sub(other.driver_plans),
+			workspace_splits: self
+				.workspace_splits
+				.wrapping_sub(other.workspace_splits),
+			over_cap_splits: self
+				.over_cap_splits
+				.wrapping_sub(other.over_cap_splits),
 			dispatches: self.dispatches.wrapping_sub(other.dispatches),
 		}
 	}
@@ -152,6 +163,8 @@ std::thread_local! {
 			stack_checks: 0,
 			plan_checks: 0,
 			driver_plans: 0,
+			workspace_splits: 0,
+			over_cap_splits: 0,
 			dispatches: 0,
 		})
 	};

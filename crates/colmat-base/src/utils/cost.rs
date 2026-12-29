@@ -737,7 +737,7 @@ impl ParShape {
 		match self {
 			Self::Seq => Duration::MAX,
 			#[cfg(feature = "threadteam")]
-			Self::Team(_, costs) => costs.cost(threadteam::DispatchKind::Team, width),
+			Self::Team(_, costs, _) => costs.cost(threadteam::DispatchKind::Team, width),
 		}
 	}
 
@@ -751,7 +751,7 @@ impl ParShape {
 		match self {
 			Self::Seq => Duration::MAX,
 			#[cfg(feature = "threadteam")]
-			Self::Team(_, costs) => costs.min_cost(threadteam::DispatchKind::Team),
+			Self::Team(_, costs, _) => costs.min_cost(threadteam::DispatchKind::Team),
 		}
 	}
 
@@ -841,7 +841,7 @@ mod tests {
 			let costs =
 				DispatchCosts::for_class(threadteam::HostClass::Generic)
 					.with(DispatchKind::Team, WidthCosts::new(t));
-			let s = ParShape::Team(nz(6), costs);
+			let s = ParShape::Team(nz(6), costs, None);
 			let want = (2..=6).map(|w| s.dispatch_cost(nz(w))).min().unwrap();
 			assert_eq!(s.min_dispatch_cost(), want, "{t:?}");
 		}
@@ -849,7 +849,8 @@ mod tests {
 		assert_eq!(
 			ParShape::Team(
 				nz(1),
-				DispatchCosts::for_class(threadteam::HostClass::Generic)
+				DispatchCosts::for_class(threadteam::HostClass::Generic),
+				None,
 			)
 			.min_dispatch_cost(),
 			Duration::MAX
@@ -867,7 +868,7 @@ mod tests {
 			threadteam::WidthCosts::flat(Duration::from_micros(5)),
 		);
 		assert_eq!(
-			ParShape::Team(nz(2), costs).min_dispatch_cost(),
+			ParShape::Team(nz(2), costs, None).min_dispatch_cost(),
 			Duration::from_micros(5)
 		);
 	}
@@ -904,7 +905,7 @@ mod tests {
 				DispatchKind::Team,
 				WidthCosts::flat(Duration::from_micros(5)),
 			);
-		let s = ParShape::Team(nz(4), costs);
+		let s = ParShape::Team(nz(4), costs, None);
 		assert_eq!(s.dispatch_cost(nz(4)), Duration::from_micros(5));
 		assert_eq!(s.dispatch_cost(nz(1)), Duration::MAX);
 		// away from the exact boundary: `pays` compares `Duration`s as floats, and
@@ -1085,7 +1086,7 @@ mod tests {
 				.with(DispatchKind::Team, WidthCosts::flat(us(1))),
 		];
 		for costs in rows {
-			let s = ParShape::Team(nz(128), costs);
+			let s = ParShape::Team(nz(128), costs, None);
 			for w in 2..=128 {
 				assert_eq!(
 					s.dispatch_cost(nz(w)),
@@ -1096,7 +1097,7 @@ mod tests {
 		}
 		// above the largest anchor: `cost(w_m) * w / w_m` in integer nanoseconds. The flat row ends
 		// at 6, the avx512 team row at 8, the Zen2 avx2 row at 64.
-		let flat = ParShape::Team(nz(128), rows[4]);
+		let flat = ParShape::Team(nz(128), rows[4], None);
 		for (w, ns) in [
 			(8, 1333),
 			(12, 2000),
@@ -1111,10 +1112,10 @@ mod tests {
 				"flat width {w}"
 			);
 		}
-		let avx512 = ParShape::Team(nz(128), rows[1]);
+		let avx512 = ParShape::Team(nz(128), rows[1], None);
 		assert_eq!(avx512.dispatch_cost(nz(8)), Duration::from_nanos(980));
 		assert_eq!(avx512.dispatch_cost(nz(64)), Duration::from_nanos(980 * 8));
-		let zen2 = ParShape::Team(nz(128), rows[2]);
+		let zen2 = ParShape::Team(nz(128), rows[2], None);
 		assert_eq!(zen2.dispatch_cost(nz(64)), Duration::from_nanos(9333));
 		assert_eq!(zen2.dispatch_cost(nz(128)), Duration::from_nanos(18666));
 		// a region that does not pay at 8 members does not pay at 64 either
@@ -1198,6 +1199,7 @@ mod tests {
 		let team = ParShape::Team(
 			nz(6),
 			DispatchCosts::for_class(threadteam::HostClass::Aarch64Apple),
+			None,
 		);
 		let d = team.dispatch_cost(nz(6)).as_secs_f64() * 1e9;
 		for (name, r, sections) in gates(M5) {
@@ -1337,6 +1339,7 @@ mod tests {
 		let team = ParShape::Team(
 			nz(6),
 			DispatchCosts::for_class(threadteam::HostClass::Aarch64Apple),
+			None,
 		);
 		for (name, r, sections) in gates(M5) {
 			assert!(floor_units::<f64>(team, r, sections) > 0, "{name}");

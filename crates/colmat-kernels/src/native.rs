@@ -1,7 +1,7 @@
 //! The native backend ([`NativeBackend`]) and its plan.
 
 use colmat_base::mat::{MatMut, MatRef};
-use colmat_base::workspace::ScratchReq;
+use colmat_base::workspace::{ScratchReq, WorkspaceScratch};
 use colmat_base::{Accum, Conj, Par, ParShape, c32, c64};
 use colmat_primitives::gemmt::{
 	RecursivePlan, recursive_scratch, run_recursive, run_recursive_prechecked,
@@ -762,7 +762,7 @@ fn native_plan<T: Native>(call: GemmCall, par: ParShape) -> GemmPlan {
 	GemmPlan {
 		path,
 		tiles: TilePlan::split(call, par, ns),
-		scratch: native_scratch::<T>(path, call),
+		scratch: native_scratch::<T>(path, call, par),
 	}
 }
 
@@ -799,7 +799,7 @@ fn forced_gemm_plan<T: Native>(
 			GemmPlan {
 				path: GemmPath::T4aGemm,
 				tiles: TilePlan::split(call, par, ns),
-				scratch: native_scratch::<T>(GemmPath::T4aGemm, call),
+				scratch: native_scratch::<T>(GemmPath::T4aGemm, call, par),
 			}
 		},
 		GemmKernel::X86Avx2 => {
@@ -812,7 +812,7 @@ fn forced_gemm_plan<T: Native>(
 			GemmPlan {
 				path: GemmPath::X86Avx2,
 				tiles: TilePlan::split(call, par, ns),
-				scratch: native_scratch::<T>(GemmPath::X86Avx2, call),
+				scratch: native_scratch::<T>(GemmPath::X86Avx2, call, par),
 			}
 		},
 		GemmKernel::X86Avx512 => {
@@ -825,7 +825,7 @@ fn forced_gemm_plan<T: Native>(
 			GemmPlan {
 				path: GemmPath::X86Avx512,
 				tiles: TilePlan::split(call, par, ns),
-				scratch: native_scratch::<T>(GemmPath::X86Avx512, call),
+				scratch: native_scratch::<T>(GemmPath::X86Avx512, call, par),
 			}
 		},
 	}
@@ -846,9 +846,18 @@ fn native_ns_per_mac<T: Native>() -> f64 {
 /// It is an upper bound, monotone in `m`, `n` and `k` and independent of the team
 /// ([`Backend::gemm_scratch`]): `t4a-gemm`'s [`gemm_scratch_bound`](gemm::gemm_scratch_bound), or
 /// `t4a-private-gemm-x86`'s request, which does not depend on the shape of a non-empty product.
-fn native_scratch<T: Native>(path: GemmPath, call: GemmCall) -> ScratchReq {
+fn native_scratch<T: Native>(
+	path: GemmPath,
+	call: GemmCall,
+	par: ParShape,
+) -> ScratchReq {
 	let GemmCall { m, n, k, .. } = call;
 	match path {
+		// the allocating entry on a team with a workspace (#79 stage 2, decision 3)
+		#[cfg(all(target_arch = "x86_64", feature = "std"))]
+		GemmPath::X86Avx2 | GemmPath::X86Avx512 if par.has_workspace() => {
+			ScratchReq::EMPTY
+		},
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
 		GemmPath::X86Avx2 | GemmPath::X86Avx512 => ScratchReq::per_member(x86_req(
 			T::DTYPE,
@@ -857,9 +866,17 @@ fn native_scratch<T: Native>(path: GemmPath, call: GemmCall) -> ScratchReq {
 			n,
 			k,
 		)),
-		GemmPath::T4aGemm => ScratchReq::per_member(
-			gemm::gemm_scratch_bound::<T>(m, n, k, gemm::Parallelism::None),
-		),
+		GemmPath::T4aGemm => {
+			let req =
+				gemm::gemm_scratch_bound::<T>(m, n, k, gemm::Parallelism::None);
+			let scratch = ScratchReq::per_member(req);
+			match par.workspace() {
+				Some(ws) => scratch.with_workspace(
+					WorkspaceScratch::per_member(ws.slot_for(req)),
+				),
+				None => scratch,
+			}
+		},
 		_ => ScratchReq::EMPTY,
 	}
 }
@@ -913,6 +930,8 @@ fn native_run<T: Native>(
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
 		GemmPath::X86Avx2 | GemmPath::X86Avx512 => {
 			let instr = x86_instr(plan.path).unwrap();
+			// on a team with a workspace the kernel finds its own memory (`native_scratch`)
+			let from_stack = from_stack && !plan.tiles.par().has_workspace();
 			// every tile's slot is the plan's bound, which holds the tile's own request:
 			// carved from the plan's bound, never from the stack's capacity, so a larger
 			// stack (a driver's remainder) cannot change the tiling or the bits (#98 review)
@@ -1160,6 +1179,14 @@ where
 		GemmtPath::Recursive => {
 			recursive_scratch::<T, _>(&NativeBackend, &plan.recursive)
 		},
+		// The allocating entry on a team with a workspace (#79 stage 2, decision 3). The bound
+		// stays that of the recursion, which a smaller call may take.
+		#[cfg(all(target_arch = "x86_64", feature = "std"))]
+		GemmtPath::X86Avx2 | GemmtPath::X86Avx512
+			if plan.par().has_workspace() =>
+		{
+			recursive_scratch::<T, _>(&NativeBackend, &plan.recursive)
+		},
 		#[cfg(all(target_arch = "x86_64", feature = "std"))]
 		GemmtPath::X86Avx2 | GemmtPath::X86Avx512 => ScratchReq::per_member(
 			StackReq::new::<u8>(x86_gemmt_part_bytes::<T>(plan)),
@@ -1249,6 +1276,20 @@ fn native_gemmt_run<T: Native>(
 					stack,
 				);
 			}
+			// on a team with a workspace the kernel finds its own memory; the stack is still
+			// the plan's, checked before `dst` is written
+			let stack = if plan.par().has_workspace() {
+				if let Some(stack) = stack {
+					let req = native_gemmt_scratch::<T>(plan);
+					equator::assert!(
+						stack
+							.can_hold(req.caller_backed(plan.estimate().width))
+					);
+				}
+				None
+			} else {
+				stack
+			};
 			x86_gemmt_run(
 				plan, dst, accum, lhs, conj_lhs, rhs, conj_rhs, alpha, par,
 				stack,

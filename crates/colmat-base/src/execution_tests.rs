@@ -220,6 +220,90 @@ mod team {
 		exec.team(|team| f(Par::Team(team))).expect("a team token")
 	}
 
+	/// The shape says whether the token has a workspace, and the parts of a team say the same
+	/// (#79): the token of a reserved team has one, that of a plain pool has not.
+	#[test]
+	fn the_shape_carries_the_route_of_the_token() {
+		fn check(mut par: Par<'_>, workspace: bool) {
+			assert_eq!(par.shape().has_workspace(), workspace);
+			crate::utils::thread::with_width(par.reborrow(), 2, |part| {
+				assert_eq!(part.degree(), 2);
+				assert_eq!(part.shape().has_workspace(), workspace);
+			});
+			crate::utils::thread::split(par, &[2, 1], &|_, part| {
+				if part.degree() == 2 {
+					assert_eq!(part.shape().has_workspace(), workspace);
+				}
+			});
+		}
+		with_par(3, |par| check(par, true));
+		let _turn = team_turn();
+		let pool = Pool::builder()
+			.threads(3)
+			.acquire_timeout(Duration::from_secs(30))
+			.build()
+			.unwrap();
+		threadteam::Exec::new(&pool, 3)
+			.unwrap()
+			.team(|team| check(Par::Team(team), false))
+			.expect("a team token");
+	}
+
+	/// The limit of the shape is the share of one participant of the whole team, the same in
+	/// every part, so concurrent parts that each stay within it fit the cap together; a request
+	/// per domain is reserved beside the slots (#79).
+	#[test]
+	fn concurrent_parts_within_the_limit_fit_the_cap() {
+		use crate::workspace::{
+			ScratchReq, StackReq, WorkspaceScratch, reserve_workspace,
+			with_member_slot,
+		};
+		const CAP: usize = 4 << 20;
+		let _turn = team_turn();
+		let pool = Pool::builder()
+			.threads(4)
+			.acquire_timeout(Duration::from_secs(30))
+			.workspace_limit(CAP)
+			.build()
+			.unwrap();
+		let team = pool.into_team(4).expect("an idle pool");
+		team.exec(4)
+			.team(|mut team| {
+				let ws = Par::Team(team.reborrow()).shape().workspace();
+				let ws = ws.expect("a team with a workspace");
+				assert_eq!(ws.member_limit(), CAP / 4);
+				let slot = StackReq::new_aligned::<u8>(ws.member_limit(), 64);
+				assert!(ws.fits(slot));
+				let req = ScratchReq::EMPTY
+					.with_workspace(WorkspaceScratch::per_member(slot));
+				reserve_workspace(&mut Par::Team(team.reborrow()), &req);
+				let barrier = std::sync::Barrier::new(4);
+				let held = core::sync::atomic::AtomicUsize::new(0);
+				use core::sync::atomic::Ordering::Relaxed;
+				team.reborrow()
+					.split(&[1, 1, 1, 1], |_, part| {
+						let part = Par::Team(part);
+						assert_eq!(part.shape().workspace(), Some(ws));
+						with_member_slot(part, slot, |stack| {
+							// all four slots are held at once
+							barrier.wait();
+							assert!(stack.can_hold(slot));
+							held.fetch_add(1, Relaxed);
+						});
+					})
+					.unwrap();
+				assert_eq!(held.load(Relaxed), 4);
+				let domain = WorkspaceScratch {
+					per_domain: StackReq::new::<u8>(4096),
+					per_member: StackReq::new::<u8>(4096),
+				};
+				let req = ScratchReq::EMPTY.with_workspace(domain);
+				reserve_workspace(&mut Par::Team(team), &req);
+			})
+			.unwrap();
+		assert!(team.workspace_stats().retained_bytes <= CAP);
+	}
+
 	/// A team whose dispatch cost row has the given anchors.
 	fn with_row<R>(
 		width: usize,

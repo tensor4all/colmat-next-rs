@@ -823,5 +823,38 @@ fn narrowed_gives_the_shape_of_a_region() {
 		assert!(team.narrowed(3) == ParShape::team(3));
 		assert!(team.narrowed(8) == team);
 		assert!(team.narrowed(12) == team);
+
+		// the route is part of the shape, and a region keeps it (#79)
+		let workspace = Some(crate::TeamWorkspace::new(1 << 20));
+		let placed = team.with_workspace(workspace);
+		assert!(!team.has_workspace() && placed != team);
+		assert!(placed.with_workspace(None) == team);
+		assert!(ParShape::Seq.with_workspace(workspace) == ParShape::Seq);
+		assert!(!team.narrowed(3).has_workspace());
+		assert!(placed.narrowed(3).workspace() == workspace);
+	}
+}
+
+/// The slot a workspace gives for a request: the request when it fits, and the largest slot
+/// otherwise, which holds every part that fits (#79).
+#[test]
+fn the_slot_of_a_bound_holds_every_part_that_fits() {
+	use crate::TeamWorkspace;
+	use crate::workspace::{StackReq, region_bytes};
+	for limit in [0usize, 63, 64, 4096, 1 << 20] {
+		let ws = TeamWorkspace::new(limit);
+		assert_eq!(ws.member_limit(), limit);
+		for bound in [0usize, 1, 64, 65, 4096, 4097, 1 << 20, (1 << 20) + 1] {
+			let req = StackReq::new::<u8>(bound);
+			let slot = region_bytes(ws.slot_for(req));
+			assert!(slot <= limit, "{bound} in {limit}");
+			for part in [1usize, 64, 100, 4096, bound] {
+				let part = StackReq::new::<u8>(part.min(bound));
+				if ws.fits(part) {
+					assert!(region_bytes(part) <= slot, "{bound} in {limit}");
+				}
+			}
+		}
+		assert!(!ws.fits(StackReq::OVERFLOW));
 	}
 }

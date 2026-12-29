@@ -913,7 +913,7 @@ impl Conj {
 
 pub use col::{Col, ColMut, ColRef};
 pub use mat::{Mat, MatMut, MatRef, MatUninitMut};
-pub use par::{Par, ParShape};
+pub use par::{Par, ParShape, TeamWorkspace};
 pub use row::{Row, RowMut, RowRef};
 
 #[allow(unused_imports, dead_code)]

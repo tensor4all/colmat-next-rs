@@ -787,10 +787,18 @@ fn trailing_scratch<T: ComplexField, B: Backend<T>>(
 /// the degree of `par` ([`.caller_backed(par.degree())`](ScratchReq::caller_backed)). `perm` and
 /// `perm_inv` (`m` entries each) receive `P` and its inverse.
 ///
+/// On a team with a workspace the products take their packing memory there when it fits, each
+/// product decided by itself, and from `stack` otherwise (#79). The slots stay with the team: an
+/// LU whose bound ([`lu_in_place_scratch`]) does not fit leaves the workspace **filled up to its
+/// cap**, also when each of its products fits.
+/// `Team::clear_workspace` gives the memory back, and `Team::set_workspace_limit` lowers the cap
+/// ([`reserve_workspace`](colmat_base::workspace::reserve_workspace), "What stays after the call").
+///
 /// # Panics
 ///
 /// When `a`'s row stride is not 1, `perm` or `perm_inv` does not hold `m` entries, `m` does not
-/// fit `I`, or `stack` cannot hold the scratch; before `a` is written.
+/// fit `I`, `stack` cannot hold the scratch, or the workspace refuses its slots; before `a` is
+/// written.
 pub fn lu_in_place<'out, I: Index, T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	a: MatMut<'_, T, usize, usize>,
@@ -916,6 +924,8 @@ fn run<'out, I: Index, T: ComplexField, B: Backend<T>>(
 		colmat_primitives::trace::Primitive::Lu,
 		plan,
 	);
+	let mut par = par;
+	colmat_base::workspace::reserve_workspace(&mut par, &req);
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);
 	let size = Ord::min(m, n);
@@ -945,7 +955,6 @@ fn run<'out, I: Index, T: ComplexField, B: Backend<T>>(
 		params: *params,
 	};
 	let mut a = a;
-	let mut par = par;
 	let count = node(&lu, a.rb_mut(), 0, size, trans, par.reborrow(), 0, stack);
 	for (i, p) in perm.iter_mut().enumerate() {
 		*p = I::truncate(i);

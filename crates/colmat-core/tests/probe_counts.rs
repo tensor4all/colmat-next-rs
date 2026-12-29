@@ -213,3 +213,56 @@ fn lu_calls_are_bounded_f64() {
 fn lu_calls_are_bounded_c64() {
 	lu::<c64>();
 }
+
+/// Which route the split products of a team took: the slots of its workspace, or, over the
+/// cap, the caller's stack (#79). On x86-64 the native kernels find their own memory instead.
+#[cfg(all(feature = "threadteam", target_arch = "aarch64"))]
+#[test]
+fn the_route_of_the_slots_is_counted() {
+	use threadteam::{Exec, Pool};
+	let n = 400;
+	let a = Mat::<f64>::from_fn(n, n, |i, j| (i + 2 * j) as f64);
+	let product = |par: Par<'_>| {
+		let mut c = Mat::<f64>::zeros(n, n);
+		let req = colmat_primitives::matmul::matmul_scratch::<f64, _>(
+			&NativeBackend,
+			n,
+			n,
+			n,
+			par.shape(),
+		);
+		let mut buf = MemBuffer::new(req.caller_backed(par.degree()));
+		let ((), counts) = record(|| {
+			colmat_primitives::matmul::matmul_with_scratch(
+				&NativeBackend,
+				c.as_mut(),
+				colmat_base::Accum::Replace,
+				a.as_ref(),
+				colmat_base::Conj::No,
+				a.as_ref(),
+				colmat_base::Conj::No,
+				1.0,
+				par,
+				MemStack::new(&mut buf),
+			)
+		});
+		(counts.workspace_splits, counts.over_cap_splits)
+	};
+	let pool = |limit| {
+		Pool::builder()
+			.threads(4)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.workspace_limit(limit)
+			.build()
+			.unwrap()
+	};
+	for (limit, want) in [(usize::MAX, (1, 0)), (1 << 20, (0, 1))] {
+		let team = pool(limit).into_team(4).expect("an idle pool");
+		let got = team.exec(4).team(|team| product(Par::Team(team))).unwrap();
+		assert_eq!(got, want, "a cap of {limit} bytes");
+	}
+	let plain = pool(usize::MAX);
+	let mut exec = Exec::new(&plain, 4).unwrap();
+	assert_eq!(exec.team(|team| product(Par::Team(team))).unwrap(), (0, 0));
+	assert_eq!(product(Par::Seq), (0, 0));
+}

@@ -213,12 +213,12 @@ fn join_pays<T: ComplexField>(par: ParShape, n: usize, k: usize) -> bool {
 fn halves(par: ParShape) -> (ParShape, ParShape) {
 	match par {
 		#[cfg(feature = "threadteam")]
-		ParShape::Team(n, costs) => {
+		ParShape::Team(n, costs, workspace) => {
 			let w = n.get();
 			let nz = |x: usize| core::num::NonZeroUsize::new(x).unwrap();
 			(
-				ParShape::Team(nz(w - w / 2), costs),
-				ParShape::Team(nz(w / 2), costs),
+				ParShape::Team(nz(w - w / 2), costs, workspace),
+				ParShape::Team(nz(w / 2), costs, workspace),
 			)
 		},
 		_ => unreachable!("a join of one participant is not split"),
@@ -240,6 +240,7 @@ fn join_scratch(
 	let (pa, pb) = halves(par);
 	let (ra, wa) = a(pa);
 	ScratchReq::shared(StackReq::new::<u8>(ra.caller_backed_bytes(wa)))
+		.with_workspace(ra.workspace)
 		.and(b(pb).0)
 }
 
@@ -360,6 +361,8 @@ fn side_by_side(first: ScratchReq, second: ScratchReq) -> ScratchReq {
 			ScratchReq::per_member(first.per_member)
 				.or(ScratchReq::per_member(second.per_member)),
 		)
+		.with_workspace(first.workspace)
+		.with_workspace(second.workspace)
 }
 
 /// The exact scratch of [`run_recursive`] under `plan`, by a walk of the whole recursion: what
@@ -431,7 +434,7 @@ pub fn run_recursive<T: ComplexField, B: Backend<T>>(
 	rhs: MatRef<'_, T, usize, usize>,
 	conj_rhs: Conj,
 	alpha: &T,
-	par: Par<'_>,
+	mut par: Par<'_>,
 	stack: Option<&mut MemStack>,
 ) {
 	let stack = stack.map(|stack| {
@@ -440,6 +443,7 @@ pub fn run_recursive<T: ComplexField, B: Backend<T>>(
 		let req = recursive_scratch(backend, plan);
 		crate::probe_hooks::note_stack_check();
 		equator::assert!(stack.can_hold(req.caller_backed(plan.width)));
+		colmat_base::workspace::reserve_workspace(&mut par, &req);
 		let (region, _) =
 			take_region(stack, req.caller_backed_bytes(plan.width));
 		MemStack::new(region)

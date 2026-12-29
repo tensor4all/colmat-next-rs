@@ -251,3 +251,33 @@ fn the_flat_split_reserves_tiles_for_its_members_only() {
 		}
 	}
 }
+
+/// A kernel that asks a large fixed `per_member` and finds its own memory on a team (as
+/// `t4a-private-gemm-x86` does) brings nothing into what the entry asks the team's workspace
+/// for: `width x 64 MiB` would be over the default cap (#79 stage 2).
+#[test]
+fn a_large_caller_side_slot_is_not_asked_of_the_workspace() {
+	use colmat_base::utils::team::with_team;
+	for w in [2usize, 4, 8] {
+		for (n, k) in [(40usize, 30usize), (64, 2000), (300, 80)] {
+			with_team(w, |mut par| {
+				let shape = par.shape();
+				assert!(shape.has_workspace());
+				let req = trsm_scratch::<f64, _>(
+					&TileStack,
+					Triangular::Lower,
+					n,
+					k,
+					(1, n as isize),
+					shape,
+				);
+				assert!(req.per_member.size_bytes() >= PER_TILE);
+				assert_eq!(
+					req.workspace,
+					colmat_base::workspace::WorkspaceScratch::EMPTY
+				);
+				colmat_base::workspace::reserve_workspace(&mut par, &req);
+			});
+		}
+	}
+}
