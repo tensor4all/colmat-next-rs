@@ -1,11 +1,16 @@
 # AGENTS.md
 
-Before acting, read the latest shared tensor4all agent rules:
-`https://github.com/tensor4all/tensor4all-agent-rules/blob/main/rules/index.md`.
-If the network is unavailable, use the sibling checkout `../tensor4all-agent-rules/rules/index.md`.
-Load only the rule files the task needs. If neither source is available, continue and state that
-the shared rules were unavailable. `rules/common/provenance.md` applies whenever code is written
-while referencing colmat-rs, faer, LAPACK, Eigen or any other third-party code.
+Before acting, read the latest shared tensor4all agent rules, starting from:
+
+```bash
+gh api repos/tensor4all/tensor4all-agent-rules/contents/rules/index.md -H 'Accept: application/vnd.github.raw'
+```
+
+If the command fails, stop and say so. Use the sibling checkout
+`../tensor4all-agent-rules/rules/index.md` only for work without network access.
+Load only the rule files relevant to the task. `rules/common/provenance.md`
+applies whenever code is written while referencing colmat-rs, faer, LAPACK,
+Eigen or any other third-party code.
 
 The contribution workflow (issues, the PR body, gates, review, versions) is in
 [`CONTRIBUTING.md`](CONTRIBUTING.md), which points to the unified policy in `tensor4all-meta`.
