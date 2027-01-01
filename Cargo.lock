@@ -880,12 +880,13 @@ dependencies = [
 
 [[package]]
 name = "t4a-private-gemm-x86"
-version = "0.1.30"
+version = "0.1.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b25dab0c02ddb2068f8caaeeffda5d8399111007d16bbceef0fce215d54cb12"
+checksum = "300be738b4dfa4c6ea8dabe2701c37c11f73e3f53c0eebf6888ef11912e8164b"
 dependencies = [
  "defer",
  "interpol",
+ "libc",
  "num_cpus",
  "raw-cpuid",
  "sysctl",
@@ -922,9 +923,9 @@ dependencies = [
 
 [[package]]
 name = "threadteam"
-version = "0.6.0"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbc7aeede8aadfaf57ce59a69bc0788bc3196f8c17c003d531cc005204fde194"
+checksum = "4140cc1229dddf5d47cb14f9da3d3c7152a18941318b67d9691db0a3e266862a"
 dependencies = [
  "libc",
  "loom",

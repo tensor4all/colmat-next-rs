@@ -148,6 +148,16 @@ until recorded in meta.
   `t4a-private-gemm-x86` asks for about twice the L3 size per participant whatever the shape;
   that request reaches only a caller of `matmul_with_scratch`, and the rustdoc of
   `matmul_with_scratch` and `matmul_scratch` states it.
+- **Workspace of a team (#79, stage 2; proposed in this trial).** A token of a reserved
+  `threadteam::Team` has a workspace, in which each participant holds its own memory. The tiles
+  of a `t4a-gemm` product take their packing memory there. `ParShape::Team` carries what one
+  participant can hold (`TeamWorkspace`), so the route is decided from sizes, before anything is
+  reserved, and separately for each product. Two exceptions are temporary: a product whose slots
+  do not fit the cap uses the caller's stack and loses the placement (until the kernels share
+  one pack per L3 domain, tensor4all/t4a-gemm#36), and `t4a-private-gemm-x86` uses its own
+  thread-local buffers on such a team (until its `gemm_team` entry is used). The slots stay with
+  the team after a call, so a large LU leaves the workspace filled up to its cap;
+  `Team::clear_workspace` gives the memory back (rustdoc of `workspace::reserve_workspace`).
 - **Execution.** `Par::Team` wraps a threadteam token, behind `colmat-core`'s `threadteam` feature
   (meta §7a's layout puts `threadteam` under `colmat-core`). The team skeletons deal a
   `colmat-core` trait (`utils::thread::Producer`) rather than rayon's producer (debt K7), so the

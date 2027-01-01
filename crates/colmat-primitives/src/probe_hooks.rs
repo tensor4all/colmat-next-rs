@@ -71,3 +71,18 @@ pub fn note_driver_plan() {
 	#[cfg(feature = "probe-counters")]
 	crate::probe::note(|c| c.driver_plans += 1);
 }
+
+/// Counts one product split over a team with a workspace: its tiles on the slots of the
+/// workspace, or, over the cap, on the caller's stack.
+#[inline(always)]
+pub fn note_split_slots(workspace: bool) {
+	#[cfg(feature = "probe-counters")]
+	crate::probe::note(|c| {
+		*(if workspace {
+			&mut c.workspace_splits
+		} else {
+			&mut c.over_cap_splits
+		}) += 1
+	});
+	let _ = workspace;
+}

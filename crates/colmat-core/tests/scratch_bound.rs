@@ -33,8 +33,14 @@ fn shapes() -> Vec<ParShape> {
 	);
 	let mut out = vec![ParShape::Seq];
 	for w in [2usize, 3, 4, 5, 8] {
-		out.push(ParShape::Team(NonZeroUsize::new(w).unwrap(), cheap));
+		let team = ParShape::Team(NonZeroUsize::new(w).unwrap(), cheap, None);
+		out.push(team);
 		out.push(ParShape::team(w));
+		// on a workspace: slots that all fit, some that do not, and none that fits
+		for limit in [usize::MAX, 1 << 18, 0] {
+			let workspace = Some(colmat_base::TeamWorkspace::new(limit));
+			out.push(team.with_workspace(workspace));
+		}
 	}
 	out
 }

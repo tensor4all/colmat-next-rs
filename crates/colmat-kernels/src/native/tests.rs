@@ -585,6 +585,13 @@ fn planned_product_is_mains<T: TestScalar>(
 				let ((rh, cw), (nrow, ncol)) = (plan.tile(), plan.grid());
 				let tile_req = |r: usize, c: usize| -> StackReq {
 					match plan.path() {
+						// on a team with a workspace the kernel finds its own memory (#79)
+						#[cfg(all(target_arch = "x86_64", feature = "std"))]
+						GemmPath::X86Avx2 | GemmPath::X86Avx512
+							if shape.has_workspace() =>
+						{
+							StackReq::EMPTY
+						},
 						#[cfg(all(target_arch = "x86_64", feature = "std"))]
 						GemmPath::X86Avx2 | GemmPath::X86Avx512 => super::x86_req(
 							T::DTYPE,

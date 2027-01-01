@@ -351,8 +351,9 @@ fn node_scratch<T: ComplexField, B: Backend<T>>(
 ///
 /// # Panics
 ///
-/// When `a` is not square, its row stride is not 1, or `stack` cannot hold the scratch; before
-/// `a` is written.
+/// When `a` is not square, its row stride is not 1, `stack` cannot hold the scratch, or the
+/// workspace of the team refuses its slots
+/// ([`reserve_workspace`](colmat_base::workspace::reserve_workspace)); before `a` is written.
 pub fn llt_in_place<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	a: MatMut<'_, T, usize, usize>,
@@ -403,7 +404,7 @@ fn run<T: ComplexField, B: Backend<T>>(
 	plan: &LltPlan,
 	a: MatMut<'_, T, usize, usize>,
 	regularization: Regularization<T::Real>,
-	par: Par<'_>,
+	mut par: Par<'_>,
 	stack: &mut MemStack,
 ) -> Result<LltInfo, LltError> {
 	#[cfg(feature = "tuning")]
@@ -421,6 +422,7 @@ fn run<T: ComplexField, B: Backend<T>>(
 		colmat_primitives::trace::Primitive::Llt,
 		plan,
 	);
+	colmat_base::workspace::reserve_workspace(&mut par, &req);
 	let (region, _) = take_region(stack, req.caller_backed_bytes(width));
 	let stack = MemStack::new(region);
 	node(
@@ -563,20 +565,18 @@ pub fn llt_solve_in_place<T: ComplexField, B: Backend<T>>(
 	let n = l.nrows();
 	equator::assert!(all(l.ncols() == n, rhs.nrows() == n));
 	colmat_primitives::probe_hooks::note_stack_check();
-	equator::assert!(
-		stack.can_hold(
-			llt_solve_in_place_scratch(
-				backend,
-				n,
-				rhs.ncols(),
-				(rhs.row_stride(), rhs.col_stride()),
-				par.shape(),
-			)
-			.caller_backed(par.degree().max(1))
-		)
+	let req = llt_solve_in_place_scratch(
+		backend,
+		n,
+		rhs.ncols(),
+		(rhs.row_stride(), rhs.col_stride()),
+		par.shape(),
 	);
+	equator::assert!(stack.can_hold(req.caller_backed(par.degree().max(1))));
 	let mut rhs = rhs;
 	let mut par = par;
+	// for both solves, before the first writes `rhs`
+	colmat_base::workspace::reserve_workspace(&mut par, &req);
 	trsm_with_scratch(
 		backend,
 		l,

@@ -341,7 +341,11 @@ fn check_native_trsm(mut par: Par<'_>) {
 }
 
 /// Runs `f` on `Par::Seq` and on marked teams of 2 and 4, each on fresh threads (a new thread
-/// for `Seq`, a new pool for a team), so that nothing a previous check warmed up is reused.
+/// for `Seq`, a new pool for a team), so that nothing a previous check warmed up is reused. A
+/// team without a workspace is counted from its very first call. A team with one has made one
+/// product before: its first call sets up the tables of the workspace
+/// (`the_first_call_on_a_workspace_allocates_its_tables_only`), and every later call, of any
+/// shape and kind, allocates nothing (#79).
 fn on_fresh_threads(f: fn(Par<'_>)) {
 	let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
 	std::thread::spawn(move || {
@@ -354,7 +358,16 @@ fn on_fresh_threads(f: fn(Par<'_>)) {
 	for width in [2usize, 4] {
 		std::thread::spawn(move || {
 			PARTICIPANT.with(|p| p.set(true));
-			with_marked_team(width, f)
+			with_marked_pool(width, f)
+		})
+		.join()
+		.unwrap();
+		std::thread::spawn(move || {
+			PARTICIPANT.with(|p| p.set(true));
+			with_marked_team(width, |mut par| {
+				native_product(par.reborrow(), 700, 600, 500);
+				f(par)
+			})
 		})
 		.join()
 		.unwrap();
@@ -728,33 +741,164 @@ fn native_lu_allocates_nothing_from_the_first_call() {
 	on_fresh_threads(check_native_lu);
 }
 
-/// Runs `f` on a team of `width` participants whose members are marked as participating.
+/// Runs `f` on a team of `width` participants, with a workspace, whose members are marked as
+/// participating.
 #[cfg(feature = "threadteam")]
 fn with_marked_team(width: usize, f: impl FnOnce(Par<'_>)) {
-	let pool = threadteam::Pool::builder()
+	let team = marked_pool(width).into_team(width).expect("an idle pool");
+	team.exec(width)
+		.team(|team| on_marked(team, width, true, f))
+		.expect("a team token");
+}
+
+/// As [`with_marked_team`], on a section of a plain pool: a team without a workspace.
+#[cfg(feature = "threadteam")]
+fn with_marked_pool(width: usize, f: impl FnOnce(Par<'_>)) {
+	let pool = marked_pool(width);
+	threadteam::Exec::new(&pool, width)
+		.expect("a budget within the pool")
+		.team(|team| on_marked(team, width, false, f))
+		.expect("a team token");
+}
+
+#[cfg(feature = "threadteam")]
+fn marked_pool(width: usize) -> threadteam::Pool {
+	threadteam::Pool::builder()
 		.threads(width)
 		.acquire_timeout(std::time::Duration::from_secs(30))
 		.build()
-		.expect("a pool");
-	let team = pool.into_team(width).expect("an idle pool");
-	let mut exec = team.exec(width);
-	exec.team(|mut team| {
-		// Mark the threads of the team, not every worker of the pool: the caller is a
-		// participant, so one of the `width` workers is spare. It allocates when it first goes
-		// to sleep in Rayon (on Apple targets `std` boxes the pthread mutex and condvar lazily,
-		// 64 and 48 bytes), at a moment that depends on the load of the host (#41).
-		let marked = AtomicUsize::new(0);
-		team.reborrow().run(|_, _| {
-			PARTICIPANT.with(|p| p.set(true));
-			marked.fetch_add(1, Ordering::Relaxed);
-		});
-		assert_eq!(marked.load(Ordering::Relaxed), width);
-		f(Par::Team(team.reborrow()));
-		// The threads outlive the team: unmark them, or one that first goes to sleep once the
-		// team is released is counted in the next team's calls.
-		team.run(|_, _| PARTICIPANT.with(|p| p.set(false)));
+		.expect("a pool")
+}
+
+/// Marks the members of `team`, runs `f`, and unmarks them.
+#[cfg(feature = "threadteam")]
+fn on_marked(
+	mut team: threadteam::TeamExec<'_>,
+	width: usize,
+	workspace: bool,
+	f: impl FnOnce(Par<'_>),
+) {
+	assert_eq!(team.has_workspace(), workspace);
+	// Mark the threads of the team, not every worker of the pool: the caller is a
+	// participant, so one of the `width` workers is spare. It allocates when it first goes
+	// to sleep in Rayon (on Apple targets `std` boxes the pthread mutex and condvar lazily,
+	// 64 and 48 bytes), at a moment that depends on the load of the host (#41).
+	let marked = AtomicUsize::new(0);
+	team.reborrow().run(|_, _| {
+		PARTICIPANT.with(|p| p.set(true));
+		marked.fetch_add(1, Ordering::Relaxed);
+	});
+	assert_eq!(marked.load(Ordering::Relaxed), width);
+	// threadteam (0.7) resolves the placement of every child region a split or fork makes,
+	// and caches it: a miss allocates the entry once per distinct input, a hit allocates
+	// nothing. That is a pool's set-up, not something a call does; resolve every child a
+	// call can make first.
+	warm_placements(team.reborrow());
+	f(Par::Team(team.reborrow()));
+	// The threads outlive the team: unmark them, or one that first goes to sleep once the
+	// team is released is counted in the next team's calls.
+	team.run(|_, _| PARTICIPANT.with(|p| p.set(false)));
+}
+
+/// One product on the native backend that every member of `par` takes a part of; returns the
+/// allocations of the call.
+#[cfg(feature = "threadteam")]
+fn native_product(par: Par<'_>, m: usize, n: usize, k: usize) -> usize {
+	let a = Mat::from_fn(m, k, |i, j| (i + 3 * j) as f64);
+	let b = Mat::from_fn(k, n, |i, j| (2 * i + j) as f64);
+	let mut c = Mat::<f64>::zeros(m, n);
+	let mut buf = MemBuffer::new(
+		matmul_scratch::<f64>(m, n, k, par.shape()).caller_backed(par.degree()),
+	);
+	allocations(|| {
+		matmul_with_scratch(
+			c.as_mut(),
+			Accum::Replace,
+			a.as_ref(),
+			Conj::No,
+			b.as_ref(),
+			Conj::No,
+			2.0,
+			par,
+			MemStack::new(&mut buf),
+		)
 	})
-	.expect("a team token");
+}
+
+/// The first call on a new team with a workspace allocates the tables of the workspace: a few
+/// allocations, whose number does not depend on the size of the product (the slots themselves
+/// are pages of the OS). The second call, and a larger one after it, allocate nothing (#79).
+///
+/// On x86-64 the kernel takes no slots yet: on such a team it finds its own memory, in buffers of
+/// each thread that grow with the first larger product. There only a repeated call allocates
+/// nothing.
+#[cfg(feature = "threadteam")]
+#[test]
+#[cfg_attr(miri, ignore = "large products")]
+fn the_first_call_on_a_workspace_allocates_its_tables_only() {
+	let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+	for width in [2usize, 4] {
+		let first = |m, n, k| {
+			std::thread::spawn(move || {
+				PARTICIPANT.with(|p| p.set(true));
+				let mut first = 0;
+				with_marked_team(width, |mut par| {
+					first = native_product(par.reborrow(), m, n, k);
+					assert_eq!(native_product(par.reborrow(), m, n, k), 0);
+					let larger = native_product(par.reborrow(), m + 200, n, k);
+					if !cfg!(target_arch = "x86_64") {
+						assert_eq!(larger, 0);
+					}
+					assert_eq!(native_product(par, m + 200, n, k), 0);
+				});
+				first
+			})
+			.join()
+			.unwrap()
+		};
+		let (small, large) = (first(300, 280, 200), first(700, 600, 500));
+		if !cfg!(target_arch = "x86_64") {
+			assert_eq!(small, large, "on {width}");
+			assert!(small <= 2 * width, "{small} allocations on {width}");
+		}
+		eprintln!("first call on {width}: {small} allocations");
+	}
+}
+
+/// Resolves the placement of every child region `team` and its descendants can make, so that
+/// a counted call finds each one in threadteam's caches.
+///
+/// An unplaced region's children are keyed by their width alone (threadteam's `Placer::unknown`).
+/// A placed region keeps its children by `(start, share)`, and each child keeps its own children
+/// in turn (threadteam's `Derive::Child`): on Linux, where the root scope pins by default
+/// (`[ProcBind::Auto, ProcBind::Close]`), every such child is a separate entry. A child is
+/// resolved only when it splits in turn, so every child here splits, down to children of one.
+/// A child as wide as its parent splits once and is not walked again.
+#[cfg(feature = "threadteam")]
+fn warm_placements(team: threadteam::TeamExec<'_>) {
+	fn walk(mut team: threadteam::TeamExec<'_>) {
+		let size = team.size().get();
+		for start in 0..size {
+			for share in 1..=size - start {
+				let sizes = [start, share];
+				let sizes = if start == 0 { &sizes[1..] } else { &sizes[..] };
+				let last = sizes.len() - 1;
+				team.reborrow()
+					.split(sizes, |c, child| {
+						// only the last child is the one at `start..start + share`
+						if c == last && share < size {
+							walk(child);
+						} else if c == last {
+							child
+								.split(&[1], |_, _| {})
+								.expect("a child of one");
+						}
+					})
+					.expect("children within the team's width");
+			}
+		}
+	}
+	walk(team)
 }
 
 #[test]

@@ -82,6 +82,47 @@ pub struct ScratchReq {
 	pub per_domain: StackReq,
 	/// Once per participant that runs the invocation, the leader included.
 	pub per_member: StackReq,
+	/// What the parts of the invocation that keep a team token with a workspace take from that
+	/// workspace instead (#79 stage 2, proposed in this trial). It is no part of the caller's
+	/// stack, which still holds `per_member` for the parts on `Par::Seq` and for a part whose
+	/// slot does not fit; [`reserve_workspace`](super::reserve_workspace) asks the team for it.
+	/// Empty on every other route, and for a kernel that finds its own memory on a team.
+	pub workspace: WorkspaceScratch,
+}
+
+/// What an invocation takes from the workspace of its team ([`ScratchReq::workspace`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceScratch {
+	/// Once per L3 domain, shared by its participants. No kernel asks for it yet.
+	pub per_domain: StackReq,
+	/// Once per participant.
+	pub per_member: StackReq,
+}
+
+impl WorkspaceScratch {
+	/// Nothing.
+	pub const EMPTY: Self = Self {
+		per_domain: StackReq::EMPTY,
+		per_member: StackReq::EMPTY,
+	};
+
+	/// `req` once per participant.
+	#[inline]
+	pub const fn per_member(req: StackReq) -> Self {
+		Self {
+			per_domain: StackReq::EMPTY,
+			per_member: req,
+		}
+	}
+
+	/// The larger of the two in each class.
+	#[inline]
+	pub const fn or(self, other: Self) -> Self {
+		Self {
+			per_domain: or1(self.per_domain, other.per_domain),
+			per_member: or1(self.per_member, other.per_member),
+		}
+	}
 }
 
 impl Default for ScratchReq {
@@ -97,9 +138,10 @@ impl ScratchReq {
 		shared: StackReq::EMPTY,
 		per_domain: StackReq::EMPTY,
 		per_member: StackReq::EMPTY,
+		workspace: WorkspaceScratch::EMPTY,
 	};
 
-	/// The request of the three classes.
+	/// The request of the three classes, and nothing from the team's workspace.
 	#[inline]
 	pub const fn new(
 		shared: StackReq,
@@ -110,7 +152,15 @@ impl ScratchReq {
 			shared,
 			per_domain,
 			per_member,
+			workspace: WorkspaceScratch::EMPTY,
 		}
+	}
+
+	/// This request, with [`workspace`](Self::workspace) at least `req` as well.
+	#[inline]
+	pub const fn with_workspace(mut self, req: WorkspaceScratch) -> Self {
+		self.workspace = self.workspace.or(req);
+		self
 	}
 
 	/// `req` once per invocation, and nothing in the other classes.
@@ -163,25 +213,22 @@ impl ScratchReq {
 	/// starts.
 	#[inline]
 	pub const fn or(self, other: Self) -> Self {
-		const fn or1(a: StackReq, b: StackReq) -> StackReq {
-			if is_empty(a) {
-				return b;
-			}
-			if is_empty(b) {
-				return a;
-			}
-			let (x, y) = (region_bytes(a), region_bytes(b));
-			bytes_req(if x > y { x } else { y })
-		}
 		Self::new(
 			or1(self.shared, other.shared),
 			or1(self.per_domain, other.per_domain),
 			or1(self.per_member, other.per_member),
 		)
+		.with_workspace(self.workspace)
+		.with_workspace(other.workspace)
 	}
 
 	/// Two buffers alive at once in the same invocation: each class laid out side by side, the
 	/// first in front, each in a region of its own ([`region_bytes`]).
+	///
+	/// [`workspace`](Self::workspace) is the larger of the two, not their sum: a participant holds
+	/// one slot of the workspace at a time. [`with_member_slot`](super::with_member_slot) consumes
+	/// the `Par` and hands its closure a stack only, so what runs on a slot has no token to take
+	/// a second one from.
 	#[inline]
 	pub const fn and(self, other: Self) -> Self {
 		const fn and1(a: StackReq, b: StackReq) -> StackReq {
@@ -202,6 +249,8 @@ impl ScratchReq {
 			and1(self.per_domain, other.per_domain),
 			and1(self.per_member, other.per_member),
 		)
+		.with_workspace(self.workspace)
+		.with_workspace(other.workspace)
 	}
 
 	/// Whether a stack laid out for `self` holds `other`, class by class: each class of `self`
@@ -212,7 +261,23 @@ impl ScratchReq {
 		region_bytes(self.shared) >= region_bytes(other.shared)
 			&& region_bytes(self.per_domain) >= region_bytes(other.per_domain)
 			&& region_bytes(self.per_member) >= region_bytes(other.per_member)
+			&& region_bytes(self.workspace.per_domain)
+				>= region_bytes(other.workspace.per_domain)
+			&& region_bytes(self.workspace.per_member)
+				>= region_bytes(other.workspace.per_member)
 	}
+}
+
+/// The larger of two requests; as a region of [`region_bytes`] when neither is empty.
+const fn or1(a: StackReq, b: StackReq) -> StackReq {
+	if is_empty(a) {
+		return b;
+	}
+	if is_empty(b) {
+		return a;
+	}
+	let (x, y) = (region_bytes(a), region_bytes(b));
+	bytes_req(if x > y { x } else { y })
 }
 
 /// Whether `req` takes no memory (and did not overflow).

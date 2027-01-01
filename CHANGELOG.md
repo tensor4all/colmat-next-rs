@@ -300,6 +300,32 @@ All notable changes are recorded here. The format follows
     - a stack caller-backed at the plan's estimate width serves the run;
     - a larger stack gives the same bits;
     - a stack one participant short panics before the output changes.
+- `colmat-base`, `colmat-primitives`, `colmat-kernels`, `colmat-lapack` (#79, stage 2, first part;
+  breaking; proposed in this trial): on a team with a workspace (a token of a reserved
+  `threadteam::Team`), the tiles of a `t4a-gemm` product take their packing memory from the
+  workspace, where each participant holds its own. On `Par::Seq` and on a team of a plain pool
+  nothing changes, and all routes give the same bits. Needs `threadteam` 0.7.5 and
+  `t4a-private-gemm-x86` 0.1.34.
+  - **`ParShape::Team` has a third field,** `Option<TeamWorkspace>`: what the workspace of the
+    token offers one participant. `Par::shape` sets it. `ParShape::team(n)` means no workspace,
+    which asks for the larger stack. A plan made for a token without a workspace panics on a
+    token with one, and the other way round. New: `TeamWorkspace`, `ParShape::with_workspace`,
+    `workspace` and `has_workspace`.
+  - **`ScratchReq` has a fourth class,** `workspace` (`WorkspaceScratch`: `per_member`, and
+    `per_domain`, empty for now), set with `with_workspace`. It is no part of the caller-backed
+    stack. New in `colmat_base::workspace`: `reserve_workspace`, which an entry calls before any
+    output is written, and `with_member_slot`.
+  - **Temporary: over the cap.** A product whose slots do not fit the cap of the workspace takes
+    the caller's stack, and its memory loses the placement. This is decided from sizes, for each
+    product. The feature `probe-counters` counts the products on each route
+    (`Counts::workspace_splits`, `over_cap_splits`).
+  - **Temporary: x86-64.** `t4a-private-gemm-x86` finds its own memory on a team with a workspace:
+    thread-local buffers that grow, and so allocate, with the first product and a larger one later.
+  - **Memory that stays.** The slots stay with the team after a call. An LU whose scratch bound
+    is over the cap leaves the workspace filled up to it. `Team::clear_workspace` gives the memory
+    back, and `Team::set_workspace_limit` sets the cap.
+  - **Allocations.** The first call on a new team with a workspace allocates the workspace's
+    tables; a call whose slots are ready allocates nothing.
 
 - `colmat-base` (#60, step 1): a new crate holds what backends and drivers share: the views and
   `zip!`, layout copies, `Par`/`ParShape` and the team operations, the cost model, the workspace

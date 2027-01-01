@@ -253,12 +253,12 @@ fn flat_split<T: ComplexField>(
 fn halves(par: ParShape) -> (ParShape, ParShape) {
 	match par {
 		#[cfg(feature = "threadteam")]
-		ParShape::Team(n, costs) => {
+		ParShape::Team(n, costs, workspace) => {
 			let w = n.get();
 			let nz = |x: usize| core::num::NonZeroUsize::new(x).unwrap();
 			(
-				ParShape::Team(nz(w - w / 2), costs),
-				ParShape::Team(nz(w / 2), costs),
+				ParShape::Team(nz(w - w / 2), costs, workspace),
+				ParShape::Team(nz(w / 2), costs, workspace),
 			)
 		},
 		_ => unreachable!("a join of one participant is not split"),
@@ -519,6 +519,7 @@ fn split_bound<T: ComplexField, B: Backend<T>>(
 		}
 	};
 	ScratchReq::new(class(bytes.shared), class(bytes.domain), path.per_member)
+		.with_workspace(path.workspace)
 }
 
 /// The `shared` and `per_domain` bytes of a region under the column splits.
@@ -701,9 +702,12 @@ fn node_scratch_imp<T: ComplexField, B: Backend<T>>(
 		// the two halves side by side: the first's whole region in front (`shared` of the
 		// join), then the second's classes
 		let (pa, pb) = halves(par);
-		let ra = node_bytes::<T, B>(sizer, n, a, pa, rs, cs, memo);
+		let ra = node_scratch::<T, B>(sizer, n, a, pa, rs, cs, memo);
+		let bytes = ra.caller_backed_bytes(node_width::<T>(pa, n, a));
 		let rb = node_scratch::<T, B>(sizer, n, b, pb, rs, cs, memo);
-		return ScratchReq::shared(StackReq::new::<u8>(ra)).and(rb);
+		return ScratchReq::shared(StackReq::new::<u8>(bytes))
+			.with_workspace(ra.workspace)
+			.and(rb);
 	}
 	if staged::<T>(sizer.stage, n, k, rs, cs) {
 		let ld = stage::staged_stride::<T>(n);
@@ -725,11 +729,14 @@ fn node_scratch_imp<T: ComplexField, B: Backend<T>>(
 /// one, which a solve sizes alike.
 #[cfg(feature = "threadteam")]
 fn part_shapes(par: ParShape, w: usize) -> [ParShape; 2] {
-	let ParShape::Team(_, costs) = par else {
+	let ParShape::Team(_, costs, workspace) = par else {
 		unreachable!("a flat split runs on a team")
 	};
-	let team =
-		ParShape::Team(core::num::NonZeroUsize::new(w.max(1)).unwrap(), costs);
+	let team = ParShape::Team(
+		core::num::NonZeroUsize::new(w.max(1)).unwrap(),
+		costs,
+		workspace,
+	);
 	[team, if w < 2 { ParShape::Seq } else { team }]
 }
 
@@ -791,7 +798,9 @@ fn flat_scratch<T: ComplexField, B: Backend<T>>(
 					node_scratch::<T, B>(sizer, n, chunk, shape, rs, cs, memo);
 				shared = shared.max(region_bytes(child.shared));
 				domain = domain.max(region_bytes(child.per_domain));
-				member = member.or(ScratchReq::per_member(child.per_member));
+				member = member
+					.or(ScratchReq::per_member(child.per_member))
+					.with_workspace(child.workspace);
 			}
 		}
 	}
@@ -803,6 +812,7 @@ fn flat_scratch<T: ComplexField, B: Backend<T>>(
 		}
 	};
 	ScratchReq::new(times(shared), times(domain), member.per_member)
+		.with_workspace(member.workspace)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -831,7 +841,7 @@ pub fn run_solve<T: ComplexField, B: Backend<T>>(
 	tri: MatRef<'_, T, usize, usize>,
 	conj_tri: Conj,
 	rhs: MatMut<'_, T, usize, usize>,
-	par: Par<'_>,
+	mut par: Par<'_>,
 	stack: &mut MemStack,
 ) {
 	// before anything is written: a product of the recursion would find a short stack only
@@ -839,6 +849,7 @@ pub fn run_solve<T: ComplexField, B: Backend<T>>(
 	let req = solve_scratch(backend, plan);
 	crate::probe_hooks::note_stack_check();
 	equator::assert!(stack.can_hold(req.caller_backed(plan.width)));
+	colmat_base::workspace::reserve_workspace(&mut par, &req);
 	let (region, _) = take_region(stack, req.caller_backed_bytes(plan.width));
 	run_solve_prechecked(
 		backend,

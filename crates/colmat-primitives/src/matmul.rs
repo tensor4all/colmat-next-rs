@@ -116,7 +116,7 @@ fn plan_needs<T: ComplexField, B: Backend<T>>(
 /// team and a depth of at least `DEPTH_SPLIT_MIN_DEPTH`, the partial sums of a column-major
 /// matrix-vector product whose depth the team splits (`max(m, n)` rows, one column per
 /// participant), whether or not the shape takes that split.
-/// Monotone in `m`, `n` and `k`. O(1): one plan.
+/// Monotone in `m`, `n` and `k`. O(1): one plan, or two on a team with a workspace.
 pub fn matmul_scratch_bound<T: ComplexField, B: Backend<T>>(
 	backend: &B,
 	m: usize,
@@ -142,7 +142,14 @@ pub fn matmul_scratch_bound<T: ComplexField, B: Backend<T>>(
 			Ord::min(degree, k),
 		)
 	};
-	ScratchReq::shared(partials).or(backend.gemm_scratch(&plan, width))
+	let mut general = backend.gemm_scratch(&plan, width);
+	if par.has_workspace() {
+		// a kernel that finds its own memory on a team with a workspace asks for none there
+		// (`t4a-private-gemm-x86`, #79 stage 2), but does for a product on `Par::Seq`
+		let seq = backend.gemm_plan(GemmCall::new(m, n, k), ParShape::Seq);
+		general = general.or(backend.gemm_scratch(&seq, 1));
+	}
+	ScratchReq::shared(partials).or(general)
 }
 
 /// The scratch of the driver itself, without the backend's: the partial sums of a column-major
@@ -188,11 +195,28 @@ fn driver_scratch<T: ComplexField>(
 /// same plan; a packed product on a team then sizes one part of `stack` per tile for the width it
 /// runs at.
 ///
+/// **On a team with a workspace** (a token of a reserved `threadteam::Team`, #79) the tiles of a
+/// `t4a-gemm` product take their packing memory from the workspace, where each participant finds
+/// its own, and not from `stack`:
+///
+/// - The first calls make the slots, and the very first one allocates the tables of the workspace.
+///   A call whose slots are ready allocates nothing. The slots stay with the team
+///   ([`reserve_workspace`](colmat_base::workspace::reserve_workspace), "What stays after the
+///   call").
+/// - A product whose slots do not fit the cap
+///   ([`TeamWorkspace::fits`](colmat_base::TeamWorkspace::fits)) takes them from `stack`, with the
+///   same bits, and loses the placement of that memory. This is temporary, until the kernels share
+///   one pack per L3 domain. The feature `probe-counters` counts such products
+///   (`Counts::over_cap_splits`).
+/// - `t4a-private-gemm-x86` uses its own thread-local buffers on such a team for now, and asks
+///   nothing of `stack` or of the workspace. They grow, and so allocate, with the first product
+///   and with a larger one later; a repeated call allocates nothing.
+///
 /// **On x86-64 the request does not shrink with the shape.** `t4a-private-gemm-x86` asks for
 /// its L3-sized packing buffers whatever the shape, so on `NativeBackend` [`matmul_scratch`]
 /// is about twice the L3 size per participant for every product above `16^3` multiply-adds: on
 /// a host with a 32 MiB L3, about 64 MiB for a `17^3` product, and four times that on a team of
-/// four. [`matmul`] and [`matmul_with_conj`] do not take their memory from a stack, so this
+/// four without a workspace. [`matmul`] and [`matmul_with_conj`] do not take their memory from a stack, so this
 /// reaches only a caller of this entry.
 ///
 /// # Rounding on a team
@@ -225,7 +249,8 @@ fn driver_scratch<T: ComplexField>(
 /// # Panics
 ///
 /// When the shapes do not agree (`dst` is `m x n`, `lhs` is `m x k`, `rhs` is `k x n`), or when
-/// `stack` cannot hold the scratch; both before `dst` is written.
+/// `stack` cannot hold the scratch, or the workspace of the team refuses its slots
+/// ([`reserve_workspace`](colmat_base::workspace::reserve_workspace)); all before `dst` is written.
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_with_scratch<

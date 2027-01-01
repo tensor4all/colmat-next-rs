@@ -979,6 +979,21 @@ pub fn gemm_run_checks_its_inputs<T: Scalar, B: Backend<T>>(backend: &B) {
 			panicked && unchanged(&dst),
 			"{name}: a Seq plan run on a team"
 		);
+
+		// a plain-pool token has no workspace: another route, so another plan (#79)
+		let (panicked, dst) = with_team(2, |par| {
+			assert!(
+				par.shape().has_workspace(),
+				"{name}: `with_team` hands out a team with a workspace"
+			);
+			let plan =
+				backend.gemm_plan(call, par.shape().with_workspace(None));
+			attempt(&plan, m, false, par)
+		});
+		assert!(
+			panicked && unchanged(&dst),
+			"{name}: a plan of a plain-pool token run on a team with a workspace"
+		);
 	}
 
 	let plan = backend.gemm_plan(call, ParShape::Seq);
